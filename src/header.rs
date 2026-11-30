@@ -134,37 +134,89 @@ impl Header {
     /// The value is `tstr / uint` (RFC 9052 §3.1); this crate represents that
     /// shape with [`ContentType`].
     pub fn content_type(&self) -> Result<Option<ContentType>, Error> {
-        match self.0.get(iana::HeaderParameterContentType) {
+        self.content_type_at(iana::HeaderParameterContentType, "content type")
+    }
+
+    /// Sets the content type (`content type`, label 3).
+    pub fn set_content_type(&mut self, content_type: impl Into<ContentType>) -> &mut Self {
+        self.set_content_type_at(iana::HeaderParameterContentType, content_type)
+    }
+
+    /// Returns the Hash Envelope payload hash algorithm (`payload-hash-alg`,
+    /// label 258, RFC 9995), if present.
+    pub fn payload_hash_alg(&self) -> Result<Option<i64>, Error> {
+        self.0.get_i64(iana::HeaderParameterPayloadHashAlg)
+    }
+
+    /// Sets the Hash Envelope payload hash algorithm (`payload-hash-alg`,
+    /// label 258, RFC 9995).
+    pub fn set_payload_hash_alg(&mut self, alg: i64) -> &mut Self {
+        self.0.insert(iana::HeaderParameterPayloadHashAlg, alg);
+        self
+    }
+
+    /// Returns the Hash Envelope preimage content type
+    /// (`preimage-content-type`, label 259, RFC 9995), if present.
+    pub fn preimage_content_type(&self) -> Result<Option<ContentType>, Error> {
+        self.content_type_at(
+            iana::HeaderParameterPreimageContentType,
+            "preimage-content-type",
+        )
+    }
+
+    /// Sets the Hash Envelope preimage content type
+    /// (`preimage-content-type`, label 259, RFC 9995).
+    pub fn set_preimage_content_type(&mut self, content_type: impl Into<ContentType>) -> &mut Self {
+        self.set_content_type_at(iana::HeaderParameterPreimageContentType, content_type)
+    }
+
+    /// Returns the Hash Envelope payload location hint (`payload-location`,
+    /// label 260, RFC 9995), if present.
+    pub fn payload_location(&self) -> Result<Option<&str>, Error> {
+        self.0.get_text(iana::HeaderParameterPayloadLocation)
+    }
+
+    /// Sets the Hash Envelope payload location hint (`payload-location`,
+    /// label 260, RFC 9995).
+    pub fn set_payload_location(&mut self, location: impl Into<String>) -> &mut Self {
+        self.0
+            .insert(iana::HeaderParameterPayloadLocation, location.into());
+        self
+    }
+
+    fn content_type_at(&self, label: i64, name: &str) -> Result<Option<ContentType>, Error> {
+        match self.0.get(label) {
             None => Ok(None),
             Some(Value::Integer(value)) => u16::try_from(*value)
                 .map(ContentType::Uint)
                 .map(Some)
                 .map_err(|_| {
-                    Error::UnexpectedType(
-                        "content type integer must be an unsigned 16-bit CoAP Content-Format"
-                            .into(),
-                    )
+                    Error::UnexpectedType(format!(
+                        "{name} integer must be an unsigned 16-bit CoAP Content-Format"
+                    ))
                 }),
             Some(Value::Text(value)) if valid_content_type_text(value) => {
                 Ok(Some(ContentType::Text(value.clone())))
             }
-            Some(Value::Text(_)) => Err(Error::UnexpectedType(
-                        "content type must contain a valid media type and parameters without surrounding whitespace"
-                    .into(),
-            )),
-            Some(_) => Err(Error::UnexpectedType(
-                "content type must be an unsigned integer or text string".into(),
-            )),
+            Some(Value::Text(_)) => Err(Error::UnexpectedType(format!(
+                "{name} must contain a valid media type and parameters without surrounding whitespace"
+            ))),
+            Some(_) => Err(Error::UnexpectedType(format!(
+                "{name} must be an unsigned integer or text string"
+            ))),
         }
     }
 
-    /// Sets the content type (`content type`, label 3).
-    pub fn set_content_type(&mut self, content_type: impl Into<ContentType>) -> &mut Self {
+    fn set_content_type_at(
+        &mut self,
+        label: i64,
+        content_type: impl Into<ContentType>,
+    ) -> &mut Self {
         let value = match content_type.into() {
             ContentType::Uint(value) => Value::from(value),
             ContentType::Text(value) => Value::Text(value),
         };
-        self.0.insert(iana::HeaderParameterContentType, value);
+        self.0.insert(label, value);
         self
     }
 
@@ -311,7 +363,7 @@ impl Header {
     }
 }
 
-fn valid_content_type_text(value: &str) -> bool {
+pub(crate) fn valid_content_type_text(value: &str) -> bool {
     if value.trim() != value {
         return false;
     }

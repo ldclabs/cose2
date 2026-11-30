@@ -22,7 +22,11 @@ This guide is for AI coding agents and code-generation tools that need to use
 | Async or remote encryption | `prepare_encryption`, then `set_ciphertext` | Encrypt with the returned nonce and `Enc_structure` AAD. |
 | Encode or validate CWT claims | `cwt::Claims`, `cwt::ClaimsMap`, `cwt::Validator` | `Claims::to_vec` emits the untagged payload map; call `message.to_cwt_vec()` after protecting it. |
 | Decode untrusted Sign1 input with custom limits | `Sign1Message::from_slice_with_limits` with `CborLimits` | Set `require_definite` for profiles such as SD-CWT that forbid indefinite-length items. |
-| Store COSE keys | `Key` and `KeySet` | Default decode ignores malformed members per RFC 9052; use `from_slice_strict` for all-or-nothing input. |
+| Store COSE keys | `Key` and `KeySet` | Default decode ignores malformed members per RFC 9052; use `from_slice_strict` for all-or-nothing input. `AKP` (`kty = 7`) requires `alg` and `pub`. |
+| Compute a COSE Key Thumbprint | `Key::thumbprint_input`, `Key::thumbprint_with`, or `Key::thumbprint_sha256` | Implements RFC 9679 (`OKP`, uncompressed `EC2`, `RSA`, `Symmetric`, `HSS-LMS`) and RFC 9964 §6 (`AKP`). |
+| Sign or MAC a preimage digest (Hash Envelope) | `HashEnvelope::apply_to_protected` and `message.hash_envelope()` | RFC 9995 protected `258`/`259`/`260` headers; forbids `content type (3)`. |
+| Sign with post-quantum ML-DSA | `ml_dsa::MlDsaSigner` (`crypto-ml-dsa`) or `RingSigner::ml_dsa_from_seed` (`crypto-aws-lc-rs`) | RFC 9964 ML-DSA-44/65/87 (`-48`/`-49`/`-50`) using 32-byte FIPS 204 seed in `AKP` `priv`. Pure-Rust signer defaults to hedged with `with_deterministic(true)` / `sign_deterministic`. |
+| Encrypt with COSE-HPKE | `Encrypt0Message::hpke_*` (Integrated) or `Recipient::hpke_*` (Key Encryption) | Implement `HpkeSealer`/`HpkeOpener` or use two-step `prepare_hpke_*`/`set_hpke_*`; pass `HpkeHeaderLabels` for `ek`/`psk_id`. |
 | Verify a legacy countersignature | `Header::counter_signatures`, then `CounterSignature::verify` | Pass the target structure's exact protected bytes and its third body field. Prefer RFC 9338 countersignature V2 in new protocols. |
 
 ## Feature selection
@@ -33,13 +37,18 @@ This guide is for AI coding agents and code-generation tools that need to use
 - Enable `crypto-ring` or aggregate `crypto` to use `RingSigner`,
   `RingVerifier`, `RingMacer`, and `RingEncryptor`, or `crypto-aws-lc-rs` to
   back those same providers with `aws-lc-rs` instead of `ring`. When both
-  backend features are enabled, `crypto-ring` takes precedence.
+  backend features are enabled, `crypto-ring` takes precedence for classical
+  algorithms, while `crypto-aws-lc-rs` additively enables ML-DSA-44/65/87 on
+  `RingSigner`/`RingVerifier`.
 - New code that may switch between those features can use the neutral
   `BackendSigner`, `BackendVerifier`, `BackendMacer`, and `BackendEncryptor`
   aliases.
-- Standalone `crypto-ed25519-dalek` and `crypto-aes-gcm` providers are also
-  available. The dalek Ed25519 importer can derive an omitted public `x` from
-  the private seed; ring/aws-lc-rs import requires both `d` and matching `x`.
+- Standalone `crypto-ml-dsa` (pure-Rust ML-DSA-44/65/87 with hedged default and
+  deterministic option), `crypto-ed25519-dalek`, and `crypto-aes-gcm` providers
+  are also available without `ring`/`aws-lc-rs`. The dalek Ed25519 importer can
+  derive an omitted public `x` from the private seed; ring/aws-lc-rs import
+  requires both `d` and matching `x`. ML-DSA `from_cose_key` requires both 32-byte
+  `priv` seed and matching `pub` (RFC 9964 §7.4).
 - Do not add an always-on crypto dependency to this crate. Optional crypto
   providers belong behind feature flags.
 
@@ -65,16 +74,20 @@ profiles should use the fully specified `Ed25519` or `ESP*` identifiers.
 | ESP384 / ES384 | `AlgorithmESP384` / `AlgorithmES384` | `KeyTypeEC2` | `EllipticCurveP_384` | `d`, `x`, `y` | `x`, `y` |
 | RS256 / RS384 / RS512 | `AlgorithmRS256` / `AlgorithmRS384` / `AlgorithmRS512` | `KeyTypeRSA` | — | `n`, `e`, `d`, `p`, `q`, `dP`, `dQ`, `qInv` | `n`, `e` |
 | PS256 / PS384 / PS512 | `AlgorithmPS256` / `AlgorithmPS384` / `AlgorithmPS512` | `KeyTypeRSA` | — | `n`, `e`, `d`, `p`, `q`, `dP`, `dQ`, `qInv` | `n`, `e` |
+| ML-DSA-44 / 65 / 87 (`crypto-aws-lc-rs` or `crypto-ml-dsa`) | `AlgorithmML_DSA_44` / `AlgorithmML_DSA_65` / `AlgorithmML_DSA_87` | `KeyTypeAKP` | — | `pub`, 32-byte `priv` seed (must match `pub`) | `pub` |
 
 Key-parameter constants: `OKPKeyParameterD` / `OKPKeyParameterX`,
 `EC2KeyParameterD` / `EC2KeyParameterX` / `EC2KeyParameterY`,
-`RSAKeyParameterN` / `E` / `D` / `P` / `Q` / `DP` / `DQ` / `QInv`. ECDSA `x`/`y`
+`RSAKeyParameterN` / `E` / `D` / `P` / `Q` / `DP` / `DQ` / `QInv`,
+`AKPKeyParameterPub` / `AKPKeyParameterPriv`. ECDSA `x`/`y`
 are the raw affine coordinates; the provider builds the uncompressed SEC1 point.
 
 Non-key constructors also exist: `RingSigner::ed25519_from_pkcs8`,
 `esp256_from_pkcs8`, `es256_from_pkcs8`, `esp384_from_pkcs8`,
-`es384_from_pkcs8`, `rsa_from_pkcs8`, `rsa_from_der`;
-`RingVerifier::ed25519`, `ecdsa`, `rsa_components`, `rsa_der`.
+`es384_from_pkcs8`, `rsa_from_pkcs8`, `rsa_from_der`, `ml_dsa_from_seed`,
+`ml_dsa_from_pkcs8`; `RingVerifier::ed25519`, `ecdsa`, `rsa_components`,
+`rsa_der`, `ml_dsa`; and `ml_dsa::MlDsaSigner::from_seed` /
+`ml_dsa::MlDsaVerifier::from_public_key` under `crypto-ml-dsa`.
 
 ### MAC — `RingMacer` (`kty = KeyTypeSymmetric`, key param `k`)
 
@@ -109,6 +122,7 @@ cargo run --example custom_crypto_traits
 cargo run --example detached_payload
 cargo run --example cwt_sign1
 cargo run --example sign1_ring --features crypto-ring
+cargo run --example sign1_ml_dsa --features crypto-ml-dsa
 cargo run --example mac0_ring --features crypto-ring
 cargo run --example encrypt0_ring --features crypto-ring
 ```
@@ -135,6 +149,12 @@ device queue, or separate service, use the two-step message APIs instead:
   Encrypt `payload` with the returned nonce and AAD, then call
   `set_ciphertext`. For async decryption, use `prepare_decryption` with
   `ciphertext` or the detached ciphertext.
+- COSE-HPKE: `prepare_hpke_encryption` / `set_hpke_ciphertext` /
+  `prepare_hpke_decryption` on `Encrypt0Message`, and
+  `prepare_hpke_cek_encryption` / `set_hpke_encrypted_cek` /
+  `prepare_hpke_cek_decryption` on `Recipient`. COSE-HPKE forbids `IV` and
+  `Partial IV` headers and binds `next_layer_alg` via deterministic
+  `HpkeRecipientStructure`.
 
 Keep each outstanding request with its own message. Attaching an external
 result checks the prepared payload and protected headers. Multi-signature
@@ -245,6 +265,7 @@ cargo run --example custom_crypto_traits
 cargo run --example detached_payload
 cargo run --example cwt_sign1
 cargo run --example sign1_ring --features crypto-ring
+cargo run --example sign1_ml_dsa --features crypto-ml-dsa
 cargo run --example mac0_ring --features crypto-ring
 cargo run --example encrypt0_ring --features crypto-ring
 ```

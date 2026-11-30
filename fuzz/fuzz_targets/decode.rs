@@ -15,4 +15,5 @@ fuzz_target!(|data: &[u8]| {
     let _ = cose2::Encrypt0Message::from_slice(data);
     let _ = cose2::EncryptMessage::from_slice(data);
     let _ = cose2::Recipient::from_slice(data);
+    let _ = cose2::HpkeRecipientStructure::from_slice(data);
 });

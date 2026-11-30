@@ -35,8 +35,8 @@ policy for you. Issuers provide 16-byte salts; applications still use
 ```toml
 [dependencies]
 cbor2 = "1.2"
-cose2 = "0.6"
-sd-cwt = "0.4"
+cose2 = "0.7"
+sd-cwt = "0.5"
 ```
 
 When working from this repository:

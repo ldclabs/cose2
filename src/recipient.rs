@@ -10,11 +10,13 @@ use serde::{
 
 use crate::{
     header::{decode_protected, encode_protected, validate_header_buckets},
-    iana, Error, Header, Label,
+    hpke, iana, Error, Header, HpkeContext, HpkeDecryptContext, HpkeHeaderLabels, HpkeOpener,
+    HpkeRecipientStructure, HpkeSealer, Label,
 };
 
 /// The recipient algorithm class implied by a registered COSE algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RecipientAlgorithmClass {
     /// Direct use of a content-encryption key.
     Direct,
@@ -28,6 +30,8 @@ pub enum RecipientAlgorithmClass {
     DirectKeyAgreement,
     /// ECDH key agreement followed by key wrap.
     KeyAgreementWithKeyWrap,
+    /// COSE-HPKE Key Encryption (`draft-ietf-cose-hpke`).
+    HpkeKeyEncryption,
 }
 
 /// A COSE_recipient structure.
@@ -90,10 +94,196 @@ impl Recipient {
         Ok(self.alg()?.as_ref().and_then(classify_recipient_algorithm))
     }
 
-    /// Returns the decoded protected-header bytes, when this recipient came
-    /// from the wire. Newly built recipients return `None`.
+    /// Returns the preserved protected-header bytes when this recipient came
+    /// from the wire or was prepared for HPKE key encryption.
     pub fn protected_raw(&self) -> Option<&[u8]> {
         self.protected_raw.as_deref()
+    }
+
+    /// Builds the COSE-HPKE `Recipient_structure` (`draft-ietf-cose-hpke-27`
+    /// §3.3.1) for this recipient, binding `next_layer_alg` and preserving any
+    /// wire-decoded protected-header bytes verbatim.
+    pub fn hpke_recipient_structure(
+        &self,
+        next_layer_alg: impl Into<Label>,
+        extra_info: Option<&[u8]>,
+    ) -> Result<HpkeRecipientStructure, Error> {
+        HpkeRecipientStructure::from_recipient(
+            self,
+            next_layer_alg,
+            extra_info.unwrap_or(&[]).to_vec(),
+        )
+    }
+
+    /// Prepares this recipient for external or async COSE-HPKE Key Encryption
+    /// (`draft-ietf-cose-hpke-27` §3.3.2).
+    ///
+    /// Returns the [`HpkeContext`] whose `info` field is the deterministically
+    /// encoded `Recipient_structure`. After sealing the CEK, call
+    /// [`set_hpke_encrypted_cek`](Self::set_hpke_encrypted_cek).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_hpke_cek_encryption(
+        &mut self,
+        labels: &HpkeHeaderLabels,
+        alg: Option<Label>,
+        kid: Option<&[u8]>,
+        psk_id: Option<&[u8]>,
+        next_layer_alg: impl Into<Label>,
+        extra_info: Option<&[u8]>,
+        external_aad: Option<&[u8]>,
+    ) -> Result<HpkeContext, Error> {
+        if !self.recipients.is_empty() {
+            return Err(Error::Custom(
+                "COSE-HPKE recipient must not contain nested recipients".into(),
+            ));
+        }
+        let protected_raw = hpke::prepare_hpke_headers(
+            &mut self.protected,
+            &mut self.unprotected,
+            labels,
+            alg,
+            kid,
+            true,
+            psk_id,
+        )?;
+        self.protected_raw = Some(protected_raw);
+        let info = self
+            .hpke_recipient_structure(next_layer_alg, extra_info)?
+            .to_vec()?;
+        self.ciphertext = None;
+        Ok(HpkeContext {
+            aad: external_aad.unwrap_or(&[]).to_vec(),
+            info,
+            psk_id: psk_id.map(ToOwned::to_owned),
+        })
+    }
+
+    /// Stores externally produced COSE-HPKE `enc` and encrypted CEK bytes on
+    /// this recipient.
+    pub fn set_hpke_encrypted_cek(
+        &mut self,
+        labels: &HpkeHeaderLabels,
+        enc: impl Into<Vec<u8>>,
+        ciphertext: impl Into<Vec<u8>>,
+    ) -> Result<(), Error> {
+        if !self.recipients.is_empty() {
+            return Err(Error::Custom(
+                "COSE-HPKE recipient must not contain nested recipients".into(),
+            ));
+        }
+        let ciphertext = ciphertext.into();
+        if ciphertext.is_empty() {
+            return Err(Error::Custom(
+                "COSE-HPKE recipient requires non-empty encrypted CEK ciphertext".into(),
+            ));
+        }
+        if let Some(raw) = &self.protected_raw {
+            crate::header::validate_protected_state(&self.protected, raw)?;
+        }
+        hpke::set_hpke_ek(&self.protected, &mut self.unprotected, labels, enc.into())?;
+        self.ciphertext = Some(ciphertext);
+        Ok(())
+    }
+
+    /// Prepares this decoded COSE-HPKE recipient for external or async CEK
+    /// decryption.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_hpke_cek_decryption(
+        &self,
+        labels: &HpkeHeaderLabels,
+        alg: Option<Label>,
+        psk_id: Option<&[u8]>,
+        next_layer_alg: impl Into<Label>,
+        extra_info: Option<&[u8]>,
+        external_aad: Option<&[u8]>,
+        understood_critical_headers: &[Label],
+    ) -> Result<HpkeDecryptContext, Error> {
+        if !self.recipients.is_empty() {
+            return Err(Error::Custom(
+                "COSE-HPKE recipient must not contain nested recipients".into(),
+            ));
+        }
+        validate_header_buckets(&self.protected, &self.unprotected)?;
+        if let Some(raw) = &self.protected_raw {
+            crate::header::validate_protected_state(&self.protected, raw)?;
+        }
+        if self.ciphertext.as_ref().is_none_or(Vec::is_empty) {
+            return Err(Error::Custom(
+                "COSE-HPKE recipient requires non-empty encrypted CEK ciphertext".into(),
+            ));
+        }
+        let (enc, resolved_psk_id) = hpke::extract_hpke_decryption_headers(
+            &self.protected,
+            &self.unprotected,
+            labels,
+            alg,
+            psk_id,
+            understood_critical_headers,
+        )?;
+        let info = self
+            .hpke_recipient_structure(next_layer_alg, extra_info)?
+            .to_vec()?;
+        Ok(HpkeDecryptContext {
+            enc: enc.to_vec(),
+            aad: external_aad.unwrap_or(&[]).to_vec(),
+            info,
+            psk_id: resolved_psk_id,
+        })
+    }
+
+    /// Encrypts a content-encryption key (`cek`) for this recipient using
+    /// COSE-HPKE Key Encryption mode.
+    pub fn hpke_encrypt_cek(
+        &mut self,
+        sealer: &dyn HpkeSealer,
+        next_layer_alg: impl Into<Label>,
+        cek: &[u8],
+        extra_info: Option<&[u8]>,
+        external_aad: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        if cek.is_empty() {
+            return Err(Error::Custom(
+                "COSE-HPKE content-encryption key must not be empty".into(),
+            ));
+        }
+        let labels = sealer.header_labels();
+        let context = self.prepare_hpke_cek_encryption(
+            &labels,
+            sealer.alg(),
+            sealer.kid(),
+            sealer.psk_id(),
+            next_layer_alg,
+            extra_info,
+            external_aad,
+        )?;
+        let sealed = sealer.seal(&context.info, &context.aad, cek)?;
+        self.set_hpke_encrypted_cek(&labels, sealed.enc, sealed.ciphertext)
+    }
+
+    /// Decrypts the content-encryption key (`cek`) carried by this COSE-HPKE
+    /// recipient using `opener`.
+    pub fn hpke_decrypt_cek(
+        &self,
+        opener: &dyn HpkeOpener,
+        next_layer_alg: impl Into<Label>,
+        extra_info: Option<&[u8]>,
+        external_aad: Option<&[u8]>,
+    ) -> Result<Vec<u8>, Error> {
+        let labels = opener.header_labels();
+        let context = self.prepare_hpke_cek_decryption(
+            &labels,
+            opener.alg(),
+            opener.psk_id(),
+            next_layer_alg,
+            extra_info,
+            external_aad,
+            opener.understood_critical_headers(),
+        )?;
+        let ciphertext = self
+            .ciphertext
+            .as_deref()
+            .expect("ciphertext checked non-empty above");
+        opener.open(&context.enc, &context.info, &context.aad, ciphertext)
     }
 
     fn header_value(&self, label: i64) -> Option<&crate::Value> {
@@ -303,6 +493,23 @@ impl Recipient {
                     ),
                     alg,
                 )?;
+            }
+            Some(RecipientAlgorithmClass::HpkeKeyEncryption) => {
+                if self.unprotected.alg()?.is_some() {
+                    return Err(Error::Custom(
+                        "COSE-HPKE recipient requires alg in protected headers".into(),
+                    ));
+                }
+                if self.ciphertext.as_ref().is_none_or(Vec::is_empty) {
+                    return Err(Error::Custom(
+                        "COSE-HPKE recipient requires encrypted key ciphertext".into(),
+                    ));
+                }
+                if !self.recipients.is_empty() {
+                    return Err(Error::Custom(
+                        "COSE-HPKE recipient must not contain nested recipients".into(),
+                    ));
+                }
             }
             None => {}
         }

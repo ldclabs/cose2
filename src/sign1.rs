@@ -349,6 +349,20 @@ impl Sign1Message {
         validate_layer(&self.protected, &self.unprotected, &self.protected_raw)
     }
 
+    /// Extracts and validates RFC 9995 Hash Envelope metadata from this message.
+    ///
+    /// Applications remain responsible for recomputing the preimage digest with
+    /// `hash_alg` and comparing it against [`payload`](Self::payload) (or the
+    /// detached digest bytes).
+    pub fn hash_envelope(&self) -> Result<crate::HashEnvelope, Error> {
+        if self.state.initialized() {
+            self.validate_headers()?;
+        } else {
+            validate_header_buckets(&self.protected, &self.unprotected)?;
+        }
+        crate::HashEnvelope::from_headers(&self.protected, &self.unprotected)
+    }
+
     /// Re-exports the on-the-wire CBOR tag for COSE_Sign1.
     pub const TAG: u64 = iana::CBORTagCOSESign1;
 }

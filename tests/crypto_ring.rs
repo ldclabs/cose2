@@ -590,3 +590,16 @@ fn ring_rsa_verifier_exports_n_and_e() {
         .verify(b"rsa export", &signer.sign(b"rsa export").unwrap())
         .unwrap();
 }
+
+#[cfg(not(feature = "crypto-aws-lc-rs"))]
+#[test]
+fn ring_alone_rejects_ml_dsa_akp_keys() {
+    let key = Key::akp_private(
+        iana::AlgorithmML_DSA_65,
+        vec![0x11; 1952],
+        vec![0x22; 32],
+        None,
+    );
+    assert!(RingSigner::from_cose_key(&key).is_err());
+    assert!(RingVerifier::from_cose_key(&key).is_err());
+}

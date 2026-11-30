@@ -36,12 +36,15 @@
 //! Optional crypto backends are available behind feature flags; enable
 //! `crypto-ring` (or the aggregate `crypto` feature) for a `ring`-based
 //! backend, or `crypto-aws-lc-rs` for an [`aws-lc-rs`](https://crates.io/crates/aws-lc-rs)-based
-//! one. The two backends expose the same providers; when both are enabled,
-//! `crypto-ring` takes precedence. The `crypto-ed25519-dalek` feature adds a
-//! standalone Ed25519 [`Signer`]/[`Verifier`] backed by
-//! [`ed25519-dalek`](https://crates.io/crates/ed25519-dalek) (module
-//! `ed25519`), and `crypto-aes-gcm` adds an AES-GCM [`Encryptor`] backed by
-//! [`aes-gcm`](https://crates.io/crates/aes-gcm) (module `aes_gcm`).
+//! one (which also adds RFC 9964 ML-DSA-44/65/87 support). When both backend
+//! features are enabled, `crypto-ring` handles classical algorithms while
+//! `crypto-aws-lc-rs` still provides ML-DSA additively. The
+//! `crypto-ed25519-dalek` feature adds a standalone Ed25519 [`Signer`]/[`Verifier`]
+//! backed by [`ed25519-dalek`](https://crates.io/crates/ed25519-dalek) (module
+//! `ed25519`), `crypto-ml-dsa` adds a standalone pure-Rust ML-DSA
+//! [`Signer`]/[`Verifier`] backed by [`ml-dsa`](https://crates.io/crates/ml-dsa)
+//! (module `ml_dsa`), and `crypto-aes-gcm` adds an AES-GCM [`Encryptor`]
+//! backed by [`aes-gcm`](https://crates.io/crates/aes-gcm) (module `aes_gcm`).
 //!
 //! # Example: COSE_Sign1 round trip
 //!
@@ -88,6 +91,8 @@ mod context;
 mod countersign;
 mod encrypt;
 mod encrypt0;
+mod hash_envelope;
+mod hpke;
 mod mac;
 mod mac0;
 mod recipient;
@@ -101,9 +106,16 @@ pub mod crypto;
 pub mod cwt;
 #[cfg(feature = "crypto-ed25519-dalek")]
 pub mod ed25519;
+#[cfg(feature = "crypto-ml-dsa")]
+pub mod ml_dsa;
 
 pub use error::Error;
+pub use hash_envelope::HashEnvelope;
 pub use header::{is_understood_header, ContentType, Header};
+pub use hpke::{
+    HpkeContext, HpkeDecryptContext, HpkeHeaderLabels, HpkeOpener, HpkeRecipientStructure,
+    HpkeSealed, HpkeSealer,
+};
 pub use key::{Key, KeySet};
 pub use label::Label;
 pub use map::CoseMap;

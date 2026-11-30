@@ -65,7 +65,7 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "cose2"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "cbor2",
  "serde",
@@ -225,7 +225,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "sd-cwt"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cbor2",
  "cose2",

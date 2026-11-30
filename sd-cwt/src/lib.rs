@@ -65,11 +65,11 @@ pub const HEADER_SD_AEAD_ENCRYPTED_CLAIMS: i64 = 171;
 /// COSE header parameter `sd_aead`.
 pub const HEADER_SD_AEAD: i64 = 172;
 /// COSE header parameter `kcwt` used by Key Binding Tokens.
-pub const HEADER_KCWT: i64 = 13;
+pub const HEADER_KCWT: i64 = cose2::iana::HeaderParameterKcwt;
 /// COSE header parameter `CWT_Claims`.
-pub const HEADER_CWT_CLAIMS: i64 = 15;
+pub const HEADER_CWT_CLAIMS: i64 = cose2::iana::HeaderParameterCwtClaims;
 /// COSE header parameter `typ`.
-pub const HEADER_TYP: i64 = 16;
+pub const HEADER_TYP: i64 = cose2::iana::HeaderParameterTyp;
 
 /// CoAP content-format number for `application/sd-cwt`.
 pub const CONTENT_FORMAT_SD_CWT: i64 = 293;

@@ -4,7 +4,8 @@ use cbor2::Cbor;
 
 use crate::{
     header::{decode_protected, validate_header_buckets, validate_layer},
-    iana, tag, util, EncryptionContext, Encryptor, Error, Header, Label,
+    hpke, iana, tag, util, EncryptionContext, Encryptor, Error, Header, HpkeContext,
+    HpkeDecryptContext, HpkeHeaderLabels, HpkeOpener, HpkeSealer, Label,
 };
 
 /// The on-the-wire COSE_Encrypt0 array: `[protected, unprotected, ciphertext]`.
@@ -368,6 +369,280 @@ impl Encrypt0Message {
     ) -> Result<Self, Error> {
         let mut msg = Self::from_slice(data)?;
         msg.decrypt_detached(encryptor, detached_ciphertext, external_aad)?;
+        Ok(msg)
+    }
+
+    /// Prepares this message for external or async COSE-HPKE Integrated
+    /// Encryption (`draft-ietf-cose-hpke-27` §3.2).
+    ///
+    /// Unlike symmetric AEAD encryption, COSE-HPKE forbids `IV` and
+    /// `Partial IV` headers and derives nonces internally. After sealing
+    /// [`payload`](Self::payload) with the returned [`HpkeContext`], call
+    /// [`set_hpke_ciphertext`](Self::set_hpke_ciphertext) and then
+    /// [`to_vec`](Self::to_vec).
+    pub fn prepare_hpke_encryption(
+        &mut self,
+        labels: &HpkeHeaderLabels,
+        alg: Option<Label>,
+        kid: Option<&[u8]>,
+        psk_id: Option<&[u8]>,
+        external_aad: Option<&[u8]>,
+        info: Option<&[u8]>,
+    ) -> Result<HpkeContext, Error> {
+        let context = self.hpke_encryption_context(labels, alg, kid, psk_id, external_aad, info)?;
+        let inputs = util::PreparedEncryption::new(self.payload.as_deref(), &self.unprotected)?;
+        self.state = util::OperationState::Awaiting(inputs);
+        Ok(context)
+    }
+
+    fn hpke_encryption_context(
+        &mut self,
+        labels: &HpkeHeaderLabels,
+        alg: Option<Label>,
+        kid: Option<&[u8]>,
+        psk_id: Option<&[u8]>,
+        external_aad: Option<&[u8]>,
+        info: Option<&[u8]>,
+    ) -> Result<HpkeContext, Error> {
+        util::require_plaintext(&self.payload, "Encrypt0Message::prepare_hpke_encryption")?;
+        let protected_raw = hpke::prepare_hpke_headers(
+            &mut self.protected,
+            &mut self.unprotected,
+            labels,
+            alg,
+            kid,
+            false,
+            psk_id,
+        )?;
+        let aad = Self::to_be_encrypted(&protected_raw, external_aad.unwrap_or(&[]))?;
+        self.protected_raw = protected_raw;
+        self.state = util::OperationState::Prepared;
+        self.ciphertext.clear();
+        self.ciphertext_detached = false;
+        Ok(HpkeContext {
+            aad,
+            info: info.unwrap_or(&[]).to_vec(),
+            psk_id: psk_id.map(ToOwned::to_owned),
+        })
+    }
+
+    /// Stores externally produced COSE-HPKE `enc` and ciphertext bytes on this
+    /// message, writing `enc` to the unprotected `ek` header parameter.
+    pub fn set_hpke_ciphertext(
+        &mut self,
+        labels: &HpkeHeaderLabels,
+        enc: impl Into<Vec<u8>>,
+        ciphertext: impl Into<Vec<u8>>,
+        detached: bool,
+    ) -> Result<(), Error> {
+        if let util::OperationState::Awaiting(inputs) = &self.state {
+            inputs.check(self.payload.as_deref(), &self.unprotected)?;
+        }
+        hpke::validate_hpke_header_placement(&self.protected, &self.unprotected, labels)?;
+        util::sync_protected_raw(
+            &self.protected,
+            &self.unprotected,
+            &mut self.protected_raw,
+            &self.state,
+        )?;
+        hpke::set_hpke_ek(&self.protected, &mut self.unprotected, labels, enc.into())?;
+        self.ciphertext = ciphertext.into();
+        self.ciphertext_detached = detached;
+        self.state = util::OperationState::Complete;
+        Ok(())
+    }
+
+    /// Prepares this decoded COSE-HPKE `COSE_Encrypt0` message for external
+    /// or async decryption.
+    pub fn prepare_hpke_decryption(
+        &self,
+        labels: &HpkeHeaderLabels,
+        alg: Option<Label>,
+        psk_id: Option<&[u8]>,
+        external_aad: Option<&[u8]>,
+        info: Option<&[u8]>,
+    ) -> Result<HpkeDecryptContext, Error> {
+        self.prepare_hpke_decryption_with_crit(labels, alg, psk_id, external_aad, info, &[])
+    }
+
+    /// Prepares external COSE-HPKE decryption while accepting application
+    /// critical headers.
+    pub fn prepare_hpke_decryption_with_crit(
+        &self,
+        labels: &HpkeHeaderLabels,
+        alg: Option<Label>,
+        psk_id: Option<&[u8]>,
+        external_aad: Option<&[u8]>,
+        info: Option<&[u8]>,
+        understood_critical_headers: &[Label],
+    ) -> Result<HpkeDecryptContext, Error> {
+        self.state
+            .require_complete("Encrypt0Message must be decoded before decrypting")?;
+        validate_layer(&self.protected, &self.unprotected, &self.protected_raw)?;
+        let (enc, resolved_psk_id) = hpke::extract_hpke_decryption_headers(
+            &self.protected,
+            &self.unprotected,
+            labels,
+            alg,
+            psk_id,
+            understood_critical_headers,
+        )?;
+        let aad = Self::to_be_encrypted(&self.protected_raw, external_aad.unwrap_or(&[]))?;
+        Ok(HpkeDecryptContext {
+            enc: enc.to_vec(),
+            aad,
+            info: info.unwrap_or(&[]).to_vec(),
+            psk_id: resolved_psk_id,
+        })
+    }
+
+    /// Encrypts the payload using COSE-HPKE Integrated Encryption mode.
+    pub fn hpke_encrypt(
+        &mut self,
+        sealer: &dyn HpkeSealer,
+        external_aad: Option<&[u8]>,
+        info: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        let labels = sealer.header_labels();
+        let context = self.hpke_encryption_context(
+            &labels,
+            sealer.alg(),
+            sealer.kid(),
+            sealer.psk_id(),
+            external_aad,
+            info,
+        )?;
+        let plaintext = util::require_plaintext(&self.payload, "Encrypt0Message::hpke_encrypt")?;
+        let sealed = sealer.seal(&context.info, &context.aad, plaintext)?;
+        hpke::set_hpke_ek(&self.protected, &mut self.unprotected, &labels, sealed.enc)?;
+        self.ciphertext = sealed.ciphertext;
+        self.state = util::OperationState::Complete;
+        Ok(())
+    }
+
+    /// Encrypts the payload using COSE-HPKE and marks the ciphertext as detached.
+    pub fn hpke_encrypt_detached(
+        &mut self,
+        sealer: &dyn HpkeSealer,
+        external_aad: Option<&[u8]>,
+        info: Option<&[u8]>,
+    ) -> Result<&[u8], Error> {
+        self.hpke_encrypt(sealer, external_aad, info)?;
+        self.ciphertext_detached = true;
+        Ok(&self.ciphertext)
+    }
+
+    /// Encrypts using COSE-HPKE and encodes the message to tagged COSE_Encrypt0 bytes.
+    pub fn hpke_encrypt_and_encode(
+        &mut self,
+        sealer: &dyn HpkeSealer,
+        external_aad: Option<&[u8]>,
+        info: Option<&[u8]>,
+    ) -> Result<Vec<u8>, Error> {
+        self.hpke_encrypt(sealer, external_aad, info)?;
+        self.to_vec()
+    }
+
+    /// Encrypts using COSE-HPKE with detached ciphertext and returns
+    /// `(message, ciphertext)`.
+    pub fn hpke_encrypt_detached_and_encode(
+        &mut self,
+        sealer: &dyn HpkeSealer,
+        external_aad: Option<&[u8]>,
+        info: Option<&[u8]>,
+    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        self.hpke_encrypt_detached(sealer, external_aad, info)?;
+        let encoded = self.to_vec()?;
+        let ciphertext = std::mem::take(&mut self.ciphertext);
+        Ok((encoded, ciphertext))
+    }
+
+    /// Decrypts a COSE-HPKE `COSE_Encrypt0` message using `opener`.
+    pub fn hpke_decrypt(
+        &mut self,
+        opener: &dyn HpkeOpener,
+        external_aad: Option<&[u8]>,
+        info: Option<&[u8]>,
+    ) -> Result<&[u8], Error> {
+        self.state
+            .require_complete("Encrypt0Message must be decoded before decrypting")?;
+        if self.ciphertext_detached {
+            return Err(Error::Custom(
+                "Encrypt0Message has detached ciphertext; use hpke_decrypt_detached".into(),
+            ));
+        }
+        let labels = opener.header_labels();
+        let context = self.prepare_hpke_decryption_with_crit(
+            &labels,
+            opener.alg(),
+            opener.psk_id(),
+            external_aad,
+            info,
+            opener.understood_critical_headers(),
+        )?;
+        let plaintext = opener.open(&context.enc, &context.info, &context.aad, &self.ciphertext)?;
+        self.payload = Some(plaintext);
+        Ok(self.payload.as_deref().expect("payload was just set"))
+    }
+
+    /// Decrypts a detached-ciphertext COSE-HPKE `COSE_Encrypt0` message.
+    pub fn hpke_decrypt_detached(
+        &mut self,
+        opener: &dyn HpkeOpener,
+        detached_ciphertext: &[u8],
+        external_aad: Option<&[u8]>,
+        info: Option<&[u8]>,
+    ) -> Result<&[u8], Error> {
+        self.state
+            .require_complete("Encrypt0Message must be decoded before decrypting")?;
+        if !self.ciphertext_detached {
+            return Err(Error::Custom(
+                "Encrypt0Message carries embedded ciphertext; use hpke_decrypt".into(),
+            ));
+        }
+        let labels = opener.header_labels();
+        let context = self.prepare_hpke_decryption_with_crit(
+            &labels,
+            opener.alg(),
+            opener.psk_id(),
+            external_aad,
+            info,
+            opener.understood_critical_headers(),
+        )?;
+        let plaintext = opener.open(
+            &context.enc,
+            &context.info,
+            &context.aad,
+            detached_ciphertext,
+        )?;
+        self.ciphertext.clear();
+        self.ciphertext.extend_from_slice(detached_ciphertext);
+        self.payload = Some(plaintext);
+        Ok(self.payload.as_deref().expect("payload was just set"))
+    }
+
+    /// Decodes and decrypts a COSE-HPKE `COSE_Encrypt0` message in one step.
+    pub fn hpke_decrypt_and_decode(
+        opener: &dyn HpkeOpener,
+        data: &[u8],
+        external_aad: Option<&[u8]>,
+        info: Option<&[u8]>,
+    ) -> Result<Self, Error> {
+        let mut msg = Self::from_slice(data)?;
+        msg.hpke_decrypt(opener, external_aad, info)?;
+        Ok(msg)
+    }
+
+    /// Decodes and decrypts a detached-ciphertext COSE-HPKE `COSE_Encrypt0` message.
+    pub fn hpke_decrypt_detached_and_decode(
+        opener: &dyn HpkeOpener,
+        data: &[u8],
+        detached_ciphertext: &[u8],
+        external_aad: Option<&[u8]>,
+        info: Option<&[u8]>,
+    ) -> Result<Self, Error> {
+        let mut msg = Self::from_slice(data)?;
+        msg.hpke_decrypt_detached(opener, detached_ciphertext, external_aad, info)?;
         Ok(msg)
     }
 

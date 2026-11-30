@@ -119,7 +119,8 @@ impl Key {
     #[cfg(any(
         feature = "crypto-ring",
         feature = "crypto-aws-lc-rs",
-        feature = "crypto-ed25519-dalek"
+        feature = "crypto-ed25519-dalek",
+        feature = "crypto-ml-dsa"
     ))]
     pub(crate) fn require_any_operation(
         &self,
@@ -138,7 +139,8 @@ impl Key {
     #[cfg(any(
         feature = "crypto-ring",
         feature = "crypto-aws-lc-rs",
-        feature = "crypto-aes-gcm"
+        feature = "crypto-aes-gcm",
+        feature = "crypto-ml-dsa"
     ))]
     pub(crate) fn required_integer_alg(&self, provider: &str) -> Result<i64, Error> {
         match self.alg()? {
@@ -154,7 +156,8 @@ impl Key {
         feature = "crypto-ring",
         feature = "crypto-aws-lc-rs",
         feature = "crypto-ed25519-dalek",
-        feature = "crypto-aes-gcm"
+        feature = "crypto-aes-gcm",
+        feature = "crypto-ml-dsa"
     ))]
     pub(crate) fn require_integer_kty(&self, expected: i64) -> Result<(), Error> {
         match self.kty()? {
@@ -192,7 +195,8 @@ impl Key {
         feature = "crypto-ring",
         feature = "crypto-aws-lc-rs",
         feature = "crypto-ed25519-dalek",
-        feature = "crypto-aes-gcm"
+        feature = "crypto-aes-gcm",
+        feature = "crypto-ml-dsa"
     ))]
     pub(crate) fn required_bytes(&self, label: i64, name: &str) -> Result<&[u8], Error> {
         self.get_bytes(label)?
@@ -203,7 +207,8 @@ impl Key {
         feature = "crypto-ring",
         feature = "crypto-aws-lc-rs",
         feature = "crypto-ed25519-dalek",
-        feature = "crypto-aes-gcm"
+        feature = "crypto-aes-gcm",
+        feature = "crypto-ml-dsa"
     ))]
     pub(crate) fn kid_owned(&self) -> Result<Option<Vec<u8>>, Error> {
         Ok(self.kid()?.map(ToOwned::to_owned))
@@ -265,6 +270,174 @@ impl Key {
         key
     }
 
+    /// Creates a public AKP (Algorithm Key Pair, RFC 9964) COSE_Key carrying
+    /// `kty = AKP (7)`, `alg`, `pub`, and an optional `kid`.
+    pub fn akp_public(
+        alg: impl Into<Label>,
+        public_key: impl Into<Vec<u8>>,
+        kid: Option<&[u8]>,
+    ) -> Self {
+        let mut key = Key::new();
+        key.set_kty(iana::KeyTypeAKP).set_alg(alg);
+        if let Some(kid) = kid {
+            key.set_kid(kid.to_vec());
+        }
+        key.insert(iana::AKPKeyParameterPub, public_key.into());
+        key
+    }
+
+    /// Builds a public AKP verification COSE_Key with `key_ops` = verify.
+    #[cfg(any(feature = "crypto-aws-lc-rs", feature = "crypto-ml-dsa"))]
+    pub(crate) fn akp_verify_public(alg: i64, public_key: &[u8], kid: Option<&[u8]>) -> Self {
+        let mut key = Self::akp_public(alg, public_key.to_vec(), kid);
+        key.set_ops([iana::KeyOperationVerify]);
+        key
+    }
+
+    /// Creates a private AKP (Algorithm Key Pair, RFC 9964) COSE_Key carrying
+    /// `kty = AKP (7)`, `alg`, `pub`, `priv`, and an optional `kid`.
+    pub fn akp_private(
+        alg: impl Into<Label>,
+        public_key: impl Into<Vec<u8>>,
+        private_key: impl Into<Vec<u8>>,
+        kid: Option<&[u8]>,
+    ) -> Self {
+        let mut key = Self::akp_public(alg, public_key, kid);
+        key.insert(iana::AKPKeyParameterPriv, private_key.into());
+        key
+    }
+
+    /// Returns the AKP public key bytes (`pub`, label -1), if present.
+    pub fn akp_pub(&self) -> Result<Option<&[u8]>, Error> {
+        self.0.get_bytes(iana::AKPKeyParameterPub)
+    }
+
+    /// Returns the AKP private key bytes (`priv`, label -2), if present.
+    pub fn akp_priv(&self) -> Result<Option<&[u8]>, Error> {
+        self.0.get_bytes(iana::AKPKeyParameterPriv)
+    }
+
+    /// Returns the deterministic CBOR byte sequence hashed to form a COSE Key
+    /// Thumbprint (RFC 9679 §3–4 and RFC 9964 §6).
+    ///
+    /// Supported key types are `OKP` (1), `EC2` (2, uncompressed `y` byte
+    /// string only), `RSA` (3), `Symmetric` (4), `HSS-LMS` (5) and `AKP` (7).
+    /// Optional key parameters are excluded so the thumbprint identifies the
+    /// key material itself regardless of auxiliary attributes.
+    pub fn thumbprint_input(&self) -> Result<Vec<u8>, Error> {
+        self.validate()?;
+        let kty = match self.kty()? {
+            Some(Label::Int(kty)) => kty,
+            Some(_) => {
+                return Err(Error::UnexpectedType(
+                    "COSE Key Thumbprint requires an integer kty".into(),
+                ));
+            }
+            None => return Err(Error::Custom("COSE_Key is missing required kty".into())),
+        };
+
+        let mut minimal = CoseMap::new();
+        minimal.insert(iana::KeyParameterKty, kty);
+
+        match kty {
+            iana::KeyTypeOKP => {
+                let crv = self.required_thumbprint_int(iana::OKPKeyParameterCrv, "crv")?;
+                let x = self.required_thumbprint_bytes(iana::OKPKeyParameterX, "x")?;
+                minimal.insert(iana::OKPKeyParameterCrv, crv);
+                minimal.insert(iana::OKPKeyParameterX, x.to_vec());
+            }
+            iana::KeyTypeEC2 => {
+                let crv = self.required_thumbprint_int(iana::EC2KeyParameterCrv, "crv")?;
+                let x = self.required_thumbprint_bytes(iana::EC2KeyParameterX, "x")?;
+                let y = match self.0.get(iana::EC2KeyParameterY) {
+                    Some(Value::Bytes(y)) => y.as_slice(),
+                    Some(Value::Bool(_)) => {
+                        return Err(Error::UnexpectedType(
+                            "COSE Key Thumbprint for EC2 requires an uncompressed y byte string (RFC 9679 §4.2)"
+                                .into(),
+                        ));
+                    }
+                    Some(_) => {
+                        return Err(Error::UnexpectedType(
+                            "COSE_Key y must be a byte string".into(),
+                        ));
+                    }
+                    None => {
+                        return Err(Error::Custom(
+                            "COSE_Key is missing required y for thumbprint".into(),
+                        ));
+                    }
+                };
+                minimal.insert(iana::EC2KeyParameterCrv, crv);
+                minimal.insert(iana::EC2KeyParameterX, x.to_vec());
+                minimal.insert(iana::EC2KeyParameterY, y.to_vec());
+            }
+            iana::KeyTypeRSA => {
+                let n = self.required_thumbprint_bytes(iana::RSAKeyParameterN, "n")?;
+                let e = self.required_thumbprint_bytes(iana::RSAKeyParameterE, "e")?;
+                minimal.insert(iana::RSAKeyParameterN, n.to_vec());
+                minimal.insert(iana::RSAKeyParameterE, e.to_vec());
+            }
+            iana::KeyTypeSymmetric => {
+                let k = self.required_thumbprint_bytes(iana::SymmetricKeyParameterK, "k")?;
+                minimal.insert(iana::SymmetricKeyParameterK, k.to_vec());
+            }
+            iana::KeyTypeHSS_LMS => {
+                let pub_key =
+                    self.required_thumbprint_bytes(iana::HSS_LMSKeyParameterPub, "pub")?;
+                minimal.insert(iana::HSS_LMSKeyParameterPub, pub_key.to_vec());
+            }
+            iana::KeyTypeAKP => {
+                let alg = self.required_thumbprint_int(iana::KeyParameterAlg, "alg")?;
+                let pub_key = self.required_thumbprint_bytes(iana::AKPKeyParameterPub, "pub")?;
+                minimal.insert(iana::KeyParameterAlg, alg);
+                minimal.insert(iana::AKPKeyParameterPub, pub_key.to_vec());
+            }
+            other => {
+                return Err(Error::Custom(format!(
+                    "COSE Key Thumbprint is not defined for kty {other}"
+                )));
+            }
+        }
+
+        minimal.to_vec()
+    }
+
+    /// Computes a COSE Key Thumbprint (RFC 9679 / RFC 9964 §6) by applying a
+    /// caller-supplied hash function to [`thumbprint_input`](Self::thumbprint_input).
+    pub fn thumbprint_with<F, T>(&self, hash: F) -> Result<T, Error>
+    where
+        F: FnOnce(&[u8]) -> T,
+    {
+        Ok(hash(&self.thumbprint_input()?))
+    }
+
+    /// Computes the SHA-256 COSE Key Thumbprint (RFC 9679 / RFC 9964 §6).
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    pub fn thumbprint_sha256(&self) -> Result<[u8; 32], Error> {
+        self.thumbprint_with(crate::crypto::sha256)
+    }
+
+    fn required_thumbprint_int(&self, label: i64, name: &str) -> Result<i64, Error> {
+        match self.0.get_label(label)? {
+            Some(Label::Int(value)) => Ok(value),
+            Some(Label::Text(_)) => Err(Error::UnexpectedType(format!(
+                "COSE Key Thumbprint requires an integer {name}"
+            ))),
+            None => Err(Error::Custom(format!(
+                "COSE_Key is missing required {name} for thumbprint"
+            ))),
+        }
+    }
+
+    fn required_thumbprint_bytes(&self, label: i64, name: &str) -> Result<&[u8], Error> {
+        self.0.get_bytes(label)?.ok_or_else(|| {
+            Error::Custom(format!(
+                "COSE_Key is missing required {name} for thumbprint"
+            ))
+        })
+    }
+
     /// Sets the key operations.
     pub fn set_ops<I, L>(&mut self, ops: I) -> &mut Self
     where
@@ -281,15 +454,42 @@ impl Key {
         self.0.get_bytes(iana::KeyParameterBaseIV)
     }
 
-    /// Checks RFC 9052 key-object invariants enforced by this crate.
+    /// Checks RFC 9052 and RFC 9964 key-object invariants enforced by this crate.
     pub fn validate(&self) -> Result<(), Error> {
-        if self.kty()?.is_none() {
+        let Some(kty) = self.kty()? else {
             return Err(Error::Custom("COSE_Key is missing required kty".into()));
-        }
-        let _ = self.alg()?;
+        };
+        let alg = self.alg()?;
         let _ = self.ops()?;
         let _ = self.kid()?;
         let _ = self.base_iv()?;
+        if kty == Label::Int(iana::KeyTypeAKP) {
+            if alg.is_none() {
+                return Err(Error::Custom(
+                    "AKP COSE_Key is missing required alg (RFC 9964 §3)".into(),
+                ));
+            }
+            match self.akp_pub()? {
+                Some(pub_key) if !pub_key.is_empty() => {}
+                Some(_) => {
+                    return Err(Error::Custom(
+                        "AKP COSE_Key pub parameter must not be empty".into(),
+                    ));
+                }
+                None => {
+                    return Err(Error::Custom(
+                        "AKP COSE_Key is missing required pub parameter (RFC 9964 §3)".into(),
+                    ));
+                }
+            }
+            if let Some(priv_key) = self.akp_priv()? {
+                if priv_key.is_empty() {
+                    return Err(Error::Custom(
+                        "AKP COSE_Key priv parameter must not be empty".into(),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }

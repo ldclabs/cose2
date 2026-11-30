@@ -308,6 +308,16 @@ impl Mac0Message {
         &self.protected_raw
     }
 
+    /// Extracts and validates RFC 9995 Hash Envelope metadata from this message.
+    pub fn hash_envelope(&self) -> Result<crate::HashEnvelope, Error> {
+        if self.state.initialized() {
+            validate_layer(&self.protected, &self.unprotected, &self.protected_raw)?;
+        } else {
+            validate_header_buckets(&self.protected, &self.unprotected)?;
+        }
+        crate::HashEnvelope::from_headers(&self.protected, &self.unprotected)
+    }
+
     /// The on-the-wire CBOR tag for COSE_Mac0.
     pub const TAG: u64 = iana::CBORTagCOSEMac0;
 }

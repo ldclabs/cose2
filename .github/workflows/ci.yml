@@ -81,7 +81,7 @@ jobs:
         # `cargo tree -i <crate>` exits non-zero when the crate is absent from
         # the default dependency graph, which is exactly what we want.
         run: |
-          for dep in ring aws-lc-rs ed25519-dalek aes-gcm; do
+          for dep in ring aws-lc-rs ed25519-dalek aes-gcm ml-dsa; do
             if cargo tree --no-default-features -e normal -i "$dep" >/dev/null 2>&1; then
               echo "::error::$dep must not be a default dependency"
               exit 1
@@ -93,7 +93,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        feature: [crypto-ed25519-dalek, crypto-aes-gcm]
+        feature: [crypto-ed25519-dalek, crypto-aes-gcm, crypto-ml-dsa]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

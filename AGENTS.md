@@ -41,21 +41,24 @@ Quick example smoke test:
 ```sh
 cargo run --example custom_crypto_traits
 cargo run --example sign1_ring --features crypto-ring
+cargo run --example sign1_ml_dsa --features crypto-ml-dsa
 cargo run -p sd-cwt --example basic
 ```
 
 `--all-targets` does not run doctests; keep the separate `--doc` command.
 For changes affecting feature gates or providers, also lint and test the
 affected backend alone. In particular, `--all-features` never exercises the
-aws-lc-rs implementation because ring takes precedence:
+classical aws-lc-rs arms because ring takes precedence for classical algorithms
+(while `crypto-aws-lc-rs` additively enables ML-DSA):
 
 ```sh
 cargo clippy -p cose2 --no-default-features --features crypto-aws-lc-rs --all-targets -- -D warnings
 cargo test -p cose2 --no-default-features --features crypto-aws-lc-rs --all-targets
 ```
 
-Use the same commands with `crypto-ed25519-dalek` or `crypto-aes-gcm` for their
-standalone builds. Other checks, when the affected area warrants them:
+Use the same commands with `crypto-ml-dsa`, `crypto-ed25519-dalek`, or
+`crypto-aes-gcm` for their standalone builds. Other checks, when the affected
+area warrants them:
 
 ```sh
 cargo +1.89 test --workspace --all-targets --all-features
@@ -66,9 +69,9 @@ cargo llvm-cov --workspace --all-targets --all-features --fail-under-lines 85
 ```
 
 The default `cose2` dependency tree must not contain `ring`, `aws-lc-rs`,
-`ed25519-dalek`, or `aes-gcm`. Fuzz-target compilation is a build check, not a
-fuzzing run. CI also checks package contents, RustSec advisories and the IANA
-algorithm registry; report which checks actually ran.
+`ed25519-dalek`, `aes-gcm`, or `ml-dsa`. Fuzz-target compilation is a build
+check, not a fuzzing run. CI also checks package contents, RustSec advisories
+and the IANA algorithm registry; report which checks actually ran.
 
 ## Feature flags
 
@@ -76,10 +79,16 @@ algorithm registry; report which checks actually ran.
 - `crypto-ring` — `ring`-based `RingSigner` / `RingVerifier` / `RingMacer` /
   `RingEncryptor` (module `crypto`).
 - `crypto-aws-lc-rs` — the same providers backed by `aws-lc-rs` instead of
-  `ring`. The two backends share `src/crypto.rs` via a `use ring as backend` /
-  `use aws_lc_rs as backend` alias; a handful of API differences are bridged
-  with `#[cfg]` arms. When both features are enabled, `crypto-ring` wins.
+  `ring`, plus ML-DSA-44/65/87 (RFC 9964) support on `RingSigner` /
+  `RingVerifier`. The two backends share `src/crypto.rs` via a
+  `use ring as backend` / `use aws_lc_rs as backend` alias; a handful of API
+  differences are bridged with `#[cfg]` arms. When both features are enabled,
+  `crypto-ring` wins for classical algorithms while ML-DSA remains strictly
+  additive behind `#[cfg(feature = "crypto-aws-lc-rs")]`.
 - `crypto` — aggregate alias that currently enables `crypto-ring`.
+- `crypto-ml-dsa` — standalone pure-Rust `MlDsaSigner` / `MlDsaVerifier`
+  (module `ml_dsa`, RFC 9964 / FIPS 204), defaulting to hedged signing with
+  explicit deterministic signing APIs.
 - `crypto-ed25519-dalek` — standalone `Ed25519Signer` / `Ed25519Verifier`
   (module `ed25519`).
 - `crypto-aes-gcm` — standalone `AesGcmEncryptor` (module `aes_gcm`).
@@ -91,22 +100,25 @@ algorithm registry; report which checks actually ran.
 | `src/lib.rs`                                                  | Crate root and public re-exports.                                         |
 | `src/iana.rs`                                                 | IANA constants for algorithms, key parameters, claims and tags.           |
 | `src/label.rs`, `src/map.rs`                                  | `Label` (`int`/`tstr`) and the shared `CoseMap`.                          |
-| `src/header.rs`, `src/key.rs`                                 | `Header`; `Key` / `KeySet`.                                               |
+| `src/header.rs`, `src/key.rs`                                 | `Header`; `Key` (incl. AKP + RFC 9679 thumbprints) / `KeySet`.            |
+| `src/hash_envelope.rs`                                        | RFC 9995 `HashEnvelope` protected-header helper and validator.            |
+| `src/hpke.rs`                                                 | COSE-HPKE (`draft-ietf-cose-hpke-27`) traits, labels and `Recipient_structure`. |
 | `src/sign1.rs`, `src/sign.rs`                                 | `Sign1Message`; `SignMessage` / `Signature`.                              |
 | `src/mac0.rs`, `src/mac.rs`                                   | `Mac0Message`; `MacMessage`.                                              |
-| `src/encrypt0.rs`, `src/encrypt.rs`                           | `Encrypt0Message`; `EncryptMessage`.                                      |
-| `src/recipient.rs`, `src/context.rs`                          | `Recipient`; `KdfContext` / `PartyInfo` / `SuppPubInfo`.                  |
+| `src/encrypt0.rs`, `src/encrypt.rs`                           | `Encrypt0Message` (incl. COSE-HPKE); `EncryptMessage`.                    |
+| `src/recipient.rs`, `src/context.rs`                          | `Recipient` (incl. COSE-HPKE); `KdfContext` / `PartyInfo` / `SuppPubInfo`. |
 | `src/traits.rs`                                               | `Signer` / `Verifier` / `Macer` / `Encryptor`.                            |
 | `src/cwt.rs`                                                  | `Claims`, `Audience`, `NumericDate`, `ClaimsMap` and `Validator`.         |
-| `src/crypto.rs`                                               | Shared ring/aws-lc-rs providers, also exposed through `Backend*` aliases. |
-| `src/ed25519.rs`, `src/aes_gcm.rs`                            | Standalone cryptographic providers.                                       |
+| `src/crypto.rs`                                               | Shared ring/aws-lc-rs providers (incl. additive aws-lc-rs ML-DSA).        |
+| `src/ml_dsa.rs`, `src/ed25519.rs`, `src/aes_gcm.rs`           | Standalone cryptographic providers (`crypto-ml-dsa`, dalek, aes-gcm).       |
 | `src/strict.rs`, `src/countersign.rs`                         | Strict CBOR checks; legacy full countersignatures.                        |
 | `src/error.rs`, `src/tag.rs`, `src/util.rs`                   | Errors, CBOR-tag handling and message helpers.                            |
 | `tests/hardening.rs`, `tests/validation_state.rs`             | Protocol, mutable-state and decoder regressions.                          |
-| `tests/rfc_examples.rs`, `tests/crypto_*.rs`                  | RFC vectors and backend coverage.                                         |
+| `tests/pqc_extensions.rs`, `tests/common/rfc9964_vectors.rs`  | RFC 9964, RFC 9679, RFC 9995, COSE-HPKE and cross-backend tests.          |
+| `tests/rfc_examples.rs`, `tests/crypto_*.rs`                  | RFC vectors and backend coverage (incl. `tests/crypto_ml_dsa.rs`).        |
 | `fuzz/fuzz_targets/`                                          | COSE decode and SD-CWT fuzz targets; separate Cargo workspace.            |
-| `scripts/check_iana_algorithms.py`                            | Compare algorithm constants with an IANA XML snapshot.                    |
-| `scripts/publish_crates.py`, `scripts/test_publish_crates.py` | Repeatable publishing and mocked release tests.                           |
+| `scripts/check_iana_algorithms.py`                            | Compare IANA algorithms, key types and key/header-alg params vs XML.      |
+| `scripts/publish_crates.py`, `scripts/test_*.py`              | Repeatable publishing and mocked script unit tests.                       |
 | `examples/`, `docs/`                                          | Runnable examples, consumer guide and migration notes.                    |
 
 `sd-cwt` keeps its public API at the crate root; its processing modules are

@@ -309,3 +309,29 @@ fn aws_lc_rs_rsa_verifier_exports_n_and_e() {
         .verify(b"rsa export", &signer.sign(b"rsa export").unwrap())
         .unwrap();
 }
+
+#[test]
+fn aws_lc_rs_ml_dsa_standalone_signs_and_verifies_all_parameter_sets() {
+    let seed = [0x33u8; 32];
+    for (alg, sig_len) in [
+        (iana::AlgorithmML_DSA_44, 2420usize),
+        (iana::AlgorithmML_DSA_65, 3309),
+        (iana::AlgorithmML_DSA_87, 4627),
+    ] {
+        let signer = RingSigner::ml_dsa_from_seed(alg, &seed, Some(b"pqc-1".to_vec())).unwrap();
+        let exported = signer.to_cose_key().unwrap();
+        assert_eq!(exported.kty().unwrap(), Some(iana::KeyTypeAKP.into()));
+        let verifier = RingVerifier::from_cose_key(&exported).unwrap();
+
+        let mut msg = Sign1Message::new(Some(b"aws-lc-rs standalone ml-dsa".to_vec()));
+        let wire = msg.sign_and_encode(&signer, Some(b"aad")).unwrap();
+        assert_eq!(msg.signature().len(), sig_len, "alg {alg}");
+
+        let decoded = Sign1Message::verify_and_decode(&verifier, &wire, Some(b"aad")).unwrap();
+        assert_eq!(
+            decoded.payload.as_deref(),
+            Some(&b"aws-lc-rs standalone ml-dsa"[..]),
+            "alg {alg}"
+        );
+    }
+}

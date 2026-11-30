@@ -20,14 +20,18 @@ to back it with [`aws-lc-rs`] instead. Both backends expose the same providers
 and implement Ed25519/EdDSA, ESP256/ES256, ESP384/ES384, RS256/384/512,
 PS256/384/512, HMAC
 256/64, HMAC 256/256, HMAC 384/384, HMAC 512/512, A128GCM, A256GCM and
-ChaCha20/Poly1305. Algorithms outside the backend's support are rejected at
-provider construction. When both backend features are enabled, `crypto-ring`
-takes precedence.
+ChaCha20/Poly1305. Enabling `crypto-aws-lc-rs` also adds post-quantum
+ML-DSA-44/65/87 (RFC 9964) support to `RingSigner`/`RingVerifier` even when
+`crypto-ring` is enabled for classical algorithms. Algorithms outside the
+backend's support are rejected at provider construction. When both backend
+features are enabled, `crypto-ring` takes precedence for classical algorithms.
 
-Alternatively, enable `crypto-ed25519-dalek` for a standalone Ed25519
-`Signer`/`Verifier` (module [`ed25519`]) backed by [`ed25519-dalek`], or
+Alternatively, enable `crypto-ml-dsa` for a standalone pure-Rust ML-DSA-44/65/87
+`Signer`/`Verifier` (module [`ml_dsa`], defaulting to FIPS 204 hedged signing
+with optional deterministic signing), `crypto-ed25519-dalek` for a standalone
+Ed25519 `Signer`/`Verifier` (module [`ed25519`]) backed by [`ed25519-dalek`], or
 `crypto-aes-gcm` for an AES-GCM (`A128GCM`/`A256GCM`) `Encryptor` (module
-[`aes_gcm`]) backed by [`aes-gcm`] — both without a `ring`/`aws-lc-rs`
+[`aes_gcm`]) backed by [`aes-gcm`] — all without a `ring`/`aws-lc-rs`
 dependency.
 
 - Typescript version: [https://github.com/ldclabs/cose-ts](https://github.com/ldclabs/cose-ts)
@@ -37,11 +41,20 @@ dependency.
 
 - **Messages** — `COSE_Sign1`, `COSE_Sign`, `COSE_Mac0`, `COSE_Mac`,
   `COSE_Encrypt0`, `COSE_Encrypt`, `COSE_recipient`.
-- **Keys** — `COSE_Key` objects (`Key`) and non-empty key sets (`KeySet`) with
-  typed accessors for `kty`, `kid`, `alg`, `key_ops` and `Base IV`.
-- **Headers** — protected/unprotected `Header` maps with integer or text
-  labels and registry constants under [`iana`], including legacy RFC 8152 full
+- **Keys & thumbprints** — `COSE_Key` objects (`Key`) and non-empty key sets
+  (`KeySet`) with typed accessors for `kty`, `kid`, `alg`, `key_ops`, `Base IV`,
+  RFC 9964 `AKP` (`kty = 7`) validation/accessors, and RFC 9679 / RFC 9964 §6
+  COSE Key Thumbprints (`thumbprint_input`, `thumbprint_with`,
+  `thumbprint_sha256`).
+- **Headers & Hash Envelope** — protected/unprotected `Header` maps with integer
+  or text labels and registry constants under [`iana`], including RFC 9995 COSE
+  Hash Envelope helpers (`HashEnvelope`) and legacy RFC 8152 full
   countersignature parsing and verification.
+- **COSE-HPKE protocol layer** — pluggable [`HpkeSealer`]/[`HpkeOpener`] traits,
+  [`HpkeHeaderLabels`], deterministic [`HpkeRecipientStructure`], and sync/async
+  Integrated Encryption (`Encrypt0Message`) and Key Encryption (`Recipient`)
+  flows aligned with `draft-ietf-cose-hpke-27` without pre-allocating unassigned
+  IANA numbers.
 - **CWT** — typed [`cwt::Claims`], a label-keyed [`cwt::ClaimsMap`], and a
   [`cwt::Validator`] for expiry, not-before, issued-at, issuer and audience.
 - **SD-CWT** — the workspace also includes [`sd-cwt`](sd-cwt/README.md), a
@@ -54,12 +67,14 @@ dependency.
   RFC 8392 `61(COSE_Tagged(...))` envelope.
 - **Optional crypto** — `crypto-ring` or `crypto-aws-lc-rs` provides
   `RingSigner`, `RingVerifier`, `RingMacer` and `RingEncryptor` implementations
-  behind a feature flag, backed by `ring` or `aws-lc-rs` respectively.
+  behind a feature flag, backed by `ring` or `aws-lc-rs` respectively (with
+  ML-DSA-44/65/87 added whenever `crypto-aws-lc-rs` is enabled).
   `BackendSigner`, `BackendVerifier`, `BackendMacer` and `BackendEncryptor`
   provide backend-neutral aliases for new code.
-  `crypto-ed25519-dalek` adds an `Ed25519Signer`/`Ed25519Verifier` backed by
-  `ed25519-dalek`, and `crypto-aes-gcm` adds an `AesGcmEncryptor` backed by
-  `aes-gcm`.
+  `crypto-ml-dsa` adds pure-Rust `MlDsaSigner`/`MlDsaVerifier` (hedged default
+  plus deterministic mode), `crypto-ed25519-dalek` adds
+  `Ed25519Signer`/`Ed25519Verifier` backed by `ed25519-dalek`, and
+  `crypto-aes-gcm` adds `AesGcmEncryptor` backed by `aes-gcm`.
 
 ## Quick start
 
@@ -105,7 +120,10 @@ assert_eq!(verified.payload.as_deref(), Some(&b"This is the content"[..]));
 | Async/remote encryption    | `prepare_encryption` then `set_ciphertext`                                            | Encrypt with the returned nonce and `Enc_structure` AAD.                                           |
 | Work with CWT claims       | `cwt::Claims`, `cwt::ClaimsMap`, `cwt::Validator`, then `message.to_cwt_vec()`        | `Claims::to_vec` is the untagged payload map; `Claims::extra` preserves custom keys.               |
 | Work with SD-CWT claims    | `sd-cwt` companion crate                                                              | Issue tag-58/62 pre-issuance claims, write `sd_claims`, and restore Holder/Verifier presentations. |
-| Work with COSE keys        | `Key`, `KeySet`                                                                       | `KeySet::lookup(kid)` returns all matches because `kid` is not unique.                             |
+| Sign with ML-DSA (PQC)     | `ml_dsa::MlDsaSigner` (`crypto-ml-dsa`) or `RingSigner::ml_dsa_from_seed` (`crypto-aws-lc-rs`) | RFC 9964 ML-DSA-44/65/87 with `AKP` (`kty = 7`); pure-Rust signer defaults to hedged with deterministic option. |
+| Sign/MAC a preimage hash   | `HashEnvelope` + `message.hash_envelope()`                                            | RFC 9995 protected `258`/`259`/`260` headers; forbids `content type (3)`.                          |
+| COSE-HPKE encryption       | `Encrypt0Message::hpke_*` / `Recipient::hpke_*` + `HpkeSealer`/`HpkeOpener`           | Pass `HpkeHeaderLabels` for `ek`/`psk_id` until IANA finalizes draft-ietf-cose-hpke numbers.       |
+| Work with COSE keys        | `Key`, `KeySet`, `Key::thumbprint_input` / `thumbprint_with` / `thumbprint_sha256`    | `KeySet::lookup(kid)` returns all matches; thumbprints follow RFC 9679 and RFC 9964 §6.            |
 
 ## Runnable examples
 
@@ -117,6 +135,7 @@ cargo run --example custom_crypto_traits
 cargo run --example detached_payload
 cargo run --example cwt_sign1
 cargo run --example sign1_ring --features crypto-ring
+cargo run --example sign1_ml_dsa --features crypto-ml-dsa
 cargo run --example mac0_ring --features crypto-ring
 cargo run --example encrypt0_ring --features crypto-ring
 cargo run -p sd-cwt --example basic
@@ -226,6 +245,11 @@ Licensed under the MIT License.
 [`cwt::ClaimsMap`]: https://docs.rs/cose2/latest/cose2/cwt/type.ClaimsMap.html
 [`cwt::Validator`]: https://docs.rs/cose2/latest/cose2/cwt/struct.Validator.html
 [`crypto`]: https://docs.rs/cose2/latest/cose2/crypto/index.html
+[`ml_dsa`]: https://docs.rs/cose2/latest/cose2/ml_dsa/index.html
+[`HpkeSealer`]: https://docs.rs/cose2/latest/cose2/trait.HpkeSealer.html
+[`HpkeOpener`]: https://docs.rs/cose2/latest/cose2/trait.HpkeOpener.html
+[`HpkeHeaderLabels`]: https://docs.rs/cose2/latest/cose2/struct.HpkeHeaderLabels.html
+[`HpkeRecipientStructure`]: https://docs.rs/cose2/latest/cose2/struct.HpkeRecipientStructure.html
 [`ed25519`]: https://docs.rs/cose2/latest/cose2/ed25519/index.html
 [`ed25519-dalek`]: https://crates.io/crates/ed25519-dalek
 [`aes_gcm`]: https://docs.rs/cose2/latest/cose2/aes_gcm/index.html

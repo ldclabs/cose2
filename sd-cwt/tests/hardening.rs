@@ -1161,3 +1161,71 @@ fn issuance_applies_caller_limits_to_the_disclosures_it_creates() {
     .unwrap();
     assert_eq!(restored.disclosed, 1);
 }
+
+#[test]
+fn sd_cwt_accepts_ml_dsa_algorithms_and_reuses_cose2_iana_headers() {
+    struct MlDsaToy(i64);
+    impl Signer for MlDsaToy {
+        fn alg(&self) -> Option<Label> {
+            Some(self.0.into())
+        }
+        fn sign(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
+            Ok(tag(data))
+        }
+    }
+    impl Verifier for MlDsaToy {
+        fn alg(&self) -> Option<Label> {
+            Some(self.0.into())
+        }
+        fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), Error> {
+            if tag(data) == signature {
+                Ok(())
+            } else {
+                Err(Error::verify("signature mismatch"))
+            }
+        }
+    }
+
+    assert_eq!(sd_cwt::HEADER_KCWT, iana::HeaderParameterKcwt);
+    assert_eq!(HEADER_CWT_CLAIMS, iana::HeaderParameterCwtClaims);
+    assert_eq!(HEADER_TYP, iana::HeaderParameterTyp);
+
+    for alg in [
+        iana::AlgorithmML_DSA_44,
+        iana::AlgorithmML_DSA_65,
+        iana::AlgorithmML_DSA_87,
+    ] {
+        let issuer = MlDsaToy(alg);
+        let preissued = Value::Map(vec![
+            (
+                Value::from(iana::CWTClaimIss),
+                Value::from("https://issuer.example"),
+            ),
+            (Value::from(iana::CWTClaimSub), Value::from("subject-pqc")),
+            (Value::from(iana::CWTClaimCnf), Value::Map(vec![])),
+            (
+                Value::Tag(TO_BE_REDACTED_TAG, Box::new(Value::from("email"))),
+                Value::from("pqc@example"),
+            ),
+        ]);
+        let issued =
+            issue_from_preissuance(preissued, &mut counting_salts(), &Sha256RedactionHasher)
+                .unwrap();
+
+        let mut msg = Sign1Message::new(Some(cbor2::to_canonical_vec(&issued.value).unwrap()));
+        set_sd_cwt_typ(&mut msg.protected);
+        set_sd_alg(&mut msg.protected, iana::AlgorithmSHA_256);
+        set_disclosures(&mut msg.unprotected, issued.disclosures.as_slice());
+        let wire = msg.sign_and_encode(&issuer, None).unwrap();
+
+        let (_decoded, restored) = verify_validate_and_restore_sd_cwt(
+            &issuer,
+            &wire,
+            None,
+            RestoreMode::Holder,
+            SdCwtValidationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(restored.disclosed, 1);
+    }
+}

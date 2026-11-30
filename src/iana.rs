@@ -220,6 +220,22 @@ pub const HeaderParameterKidContext: i64 = 10;
 pub const HeaderParameterCountersignatureV2: i64 = 11;
 /// V2 Abbreviated Countersignature.
 pub const HeaderParameterCountersignature0V2: i64 = 12;
+/// A CWT containing a COSE_Key in a `cnf` claim (RFC 9528).
+pub const HeaderParameterKcwt: i64 = 13;
+/// A CWT Claims Set containing a COSE_Key in a `cnf` claim (RFC 9528).
+pub const HeaderParameterKccs: i64 = 14;
+/// Location for CWT Claims in COSE Header Parameters (RFC 9597).
+pub const HeaderParameterCwtClaims: i64 = 15;
+/// Content type of the complete COSE object (`typ`, uint / tstr, RFC 9596).
+pub const HeaderParameterTyp: i64 = 16;
+/// Hash of a C509Certificate (`c5t`, COSE_CertHash).
+pub const HeaderParameterC5t: i64 = 22;
+/// URI pointing to a C509 certificate (`c5u`, uri).
+pub const HeaderParameterC5u: i64 = 23;
+/// An unordered bag of C509 certificates (`c5b`, COSE_C509).
+pub const HeaderParameterC5b: i64 = 24;
+/// An ordered chain of C509 certificates (`c5c`, COSE_C509).
+pub const HeaderParameterC5c: i64 = 25;
 /// An unordered bag of X.509 certificates (COSE_X509).
 pub const HeaderParameterX5Bag: i64 = 32;
 /// An ordered chain of X.509 certificates (COSE_X509).
@@ -232,12 +248,34 @@ pub const HeaderParameterX5U: i64 = 35;
 pub const HeaderParameterCuphNonce: i64 = 256;
 /// Public Key (array).
 pub const HeaderParameterCuphOwnerPubKey: i64 = 257;
+/// Hash algorithm used to produce a Hash Envelope payload (int, RFC 9995).
+pub const HeaderParameterPayloadHashAlg: i64 = 258;
+/// Content-format number or media-type name of the hashed preimage (uint / tstr, RFC 9995).
+pub const HeaderParameterPreimageContentType: i64 = 259;
+/// String or URI hint for locating the hashed preimage (tstr, RFC 9995).
+pub const HeaderParameterPayloadLocation: i64 = 260;
+/// RFC 3161 Time-Stamp Token of the COSE target (`3161-ttc`, RFC 9921).
+pub const HeaderParameter3161Ttc: i64 = 269;
+/// RFC 3161 Time-Stamp Token of the COSE countersignature target (`3161-ctt`, RFC 9921).
+pub const HeaderParameter3161Ctt: i64 = 270;
+/// SCITT / COSE transparency receipts (RFC 9942).
+pub const HeaderParameterReceipts: i64 = 394;
+/// Verifiable Data Structure algorithm identifier (`vds`, RFC 9942).
+pub const HeaderParameterVds: i64 = 395;
+/// Verifiable Data Structure proofs (`vdp`, RFC 9942).
+pub const HeaderParameterVdp: i64 = 396;
 
 // ----------------------------------------------------------------------------
 // Header algorithm parameters
 // <https://www.iana.org/assignments/cose/cose.xhtml#header-algorithm-parameters>
 // ----------------------------------------------------------------------------
 
+/// URI for the sender's C509 certificate (`c5u-sender`, uri).
+pub const HeaderAlgorithmParameterC5uSender: i64 = -32;
+/// Thumbprint for the sender's C509 certificate (`c5t-sender`, COSE_CertHash).
+pub const HeaderAlgorithmParameterC5tSender: i64 = -31;
+/// Static key C509 certificate chain (`c5c-sender`, COSE_C509).
+pub const HeaderAlgorithmParameterC5cSender: i64 = -30;
 /// static key X.509 certificate chain (COSE_X509).
 pub const HeaderAlgorithmParameterX5ChainSender: i64 = -29;
 /// URI for the sender's X.509 certificate (uri).
@@ -302,6 +340,8 @@ pub const KeyTypeSymmetric: i64 = 4;
 pub const KeyTypeHSS_LMS: i64 = 5;
 /// WalnutDSA public key.
 pub const KeyTypeWalnutDSA: i64 = 6;
+/// Algorithm Key Pair (RFC 9964).
+pub const KeyTypeAKP: i64 = 7;
 
 // ----------------------------------------------------------------------------
 // Key type parameters: OKP
@@ -386,6 +426,15 @@ pub const WalnutDSAKeyParameterMatrix1: i64 = -4;
 pub const WalnutDSAKeyParameterPermutation1: i64 = -5;
 /// NxN Matrix of entries in F_q in column-major form (array of array of uint).
 pub const WalnutDSAKeyParameterMatrix2: i64 = -6;
+
+// ----------------------------------------------------------------------------
+// Key type parameters: AKP (RFC 9964)
+// ----------------------------------------------------------------------------
+
+/// Public key (bstr).
+pub const AKPKeyParameterPub: i64 = -1;
+/// Private key (bstr).
+pub const AKPKeyParameterPriv: i64 = -2;
 
 // ----------------------------------------------------------------------------
 // Elliptic curves

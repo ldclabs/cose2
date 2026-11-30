@@ -4,12 +4,13 @@
 //! feature. Both back the same providers with an API-compatible backend
 //! ([`ring`](https://crates.io/crates/ring) or
 //! [`aws-lc-rs`](https://crates.io/crates/aws-lc-rs), respectively); when both
-//! features are enabled, `ring` takes precedence. It implements the crate's
-//! pluggable traits for the algorithms the backend exposes in COSE
-//! wire-compatible form:
+//! features are enabled, `ring` handles classical algorithms while `aws-lc-rs`
+//! additionally supplies post-quantum ML-DSA (so Cargo feature unification stays
+//! additive). It implements the crate's pluggable traits for the algorithms the
+//! backend exposes in COSE wire-compatible form:
 //!
 //! - signatures: Ed25519/EdDSA, ESP256/ES256, ESP384/ES384,
-//!   RS256/384/512, PS256/384/512
+//!   RS256/384/512, PS256/384/512, and ML-DSA-44/65/87 (with `crypto-aws-lc-rs`)
 //! - MACs: HMAC 256/64, HMAC 256/256, HMAC 384/384, HMAC 512/512
 //! - AEAD content encryption: A128GCM, A256GCM, ChaCha20/Poly1305
 //!
@@ -25,7 +26,7 @@ use ring as backend;
 use aws_lc_rs as backend;
 
 use backend::{
-    aead, hmac, rand, rsa, signature,
+    aead, digest, hmac, rand, rsa, signature,
     signature::{KeyPair, RsaParameters},
 };
 
@@ -33,6 +34,13 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::{iana, Encryptor, Error, Key, Label, Macer, Signer, Verifier};
+
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    let out = digest::digest(&digest::SHA256, data);
+    out.as_ref()
+        .try_into()
+        .expect("SHA-256 digest is always 32 bytes")
+}
 
 /// A built-in HMAC provider for COSE_Mac and COSE_Mac0.
 #[derive(Clone)]
@@ -296,6 +304,8 @@ enum RingSigningKey {
         key_pair: rsa::KeyPair,
         padding: &'static dyn signature::RsaEncoding,
     },
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    MlDsa(aws_lc_rs::signature::PqdsaKeyPair),
 }
 
 impl fmt::Debug for RingSigningKey {
@@ -304,6 +314,8 @@ impl fmt::Debug for RingSigningKey {
             RingSigningKey::Ed25519(_) => f.write_str("Ed25519"),
             RingSigningKey::Ecdsa(_) => f.write_str("Ecdsa"),
             RingSigningKey::Rsa { .. } => f.write_str("Rsa"),
+            #[cfg(feature = "crypto-aws-lc-rs")]
+            RingSigningKey::MlDsa(_) => f.write_str("MlDsa"),
         }
     }
 }
@@ -325,6 +337,10 @@ impl RingSigner {
             | iana::AlgorithmPS256
             | iana::AlgorithmPS384
             | iana::AlgorithmPS512 => Self::rsa_from_cose_key(key, alg),
+            #[cfg(feature = "crypto-aws-lc-rs")]
+            iana::AlgorithmML_DSA_44 | iana::AlgorithmML_DSA_65 | iana::AlgorithmML_DSA_87 => {
+                Self::ml_dsa_from_cose_key(key, alg)
+            }
             _ => Err(unsupported_alg("signing", alg)),
         }
     }
@@ -446,13 +462,53 @@ impl RingSigner {
         })
     }
 
+    /// Creates an ML-DSA signer from a 32-byte FIPS 204 / RFC 9964 seed.
+    ///
+    /// Available when the `crypto-aws-lc-rs` feature is enabled (including when
+    /// combined with `crypto-ring`).
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    pub fn ml_dsa_from_seed(alg: i64, seed: &[u8], kid: Option<Vec<u8>>) -> Result<Self, Error> {
+        let signing_alg = ml_dsa_signing_algorithm(alg)?;
+        if seed.len() != signing_alg.seed_len() {
+            return Err(Error::custom(format!(
+                "ML-DSA private seed must be {} bytes (RFC 9964 §4)",
+                signing_alg.seed_len()
+            )));
+        }
+        let key_pair = aws_lc_rs::signature::PqdsaKeyPair::from_seed(signing_alg, seed)
+            .map_err(|_| Error::custom("invalid ML-DSA seed"))?;
+        Ok(Self {
+            alg,
+            kid,
+            key: RingSigningKey::MlDsa(key_pair),
+        })
+    }
+
+    /// Creates an ML-DSA signer from PKCS#8 private-key bytes.
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    pub fn ml_dsa_from_pkcs8(alg: i64, pkcs8: &[u8], kid: Option<Vec<u8>>) -> Result<Self, Error> {
+        let signing_alg = ml_dsa_signing_algorithm(alg)?;
+        let key_pair = aws_lc_rs::signature::PqdsaKeyPair::from_pkcs8(signing_alg, pkcs8)
+            .map_err(|_| Error::custom("invalid ML-DSA PKCS#8 key"))?;
+        Ok(Self {
+            alg,
+            kid,
+            key: RingSigningKey::MlDsa(key_pair),
+        })
+    }
+
     /// Returns the public key as raw Ed25519 bytes, an uncompressed SEC1
-    /// point for ECDSA, or a PKCS#1 DER `RSAPublicKey` for RSA.
+    /// point for ECDSA, a PKCS#1 DER `RSAPublicKey` for RSA, or raw FIPS 204
+    /// public-key bytes for ML-DSA.
     pub fn public_key(&self) -> Option<&[u8]> {
         match &self.key {
             RingSigningKey::Ed25519(key) => Some(key.public_key().as_ref()),
             RingSigningKey::Ecdsa(key) => Some(key.public_key().as_ref()),
             RingSigningKey::Rsa { key_pair, .. } => Some(key_pair.public_key().as_ref()),
+            #[cfg(feature = "crypto-aws-lc-rs")]
+            RingSigningKey::MlDsa(key) => {
+                Some(aws_lc_rs::signature::KeyPair::public_key(key).as_ref())
+            }
         }
     }
 
@@ -474,6 +530,12 @@ impl RingSigner {
                 let (n, e) = rsa_public_key_from_der(key_pair.public_key().as_ref())?;
                 Ok(rsa_public_cose_key(self.alg, n, e, self.kid.as_deref()))
             }
+            #[cfg(feature = "crypto-aws-lc-rs")]
+            RingSigningKey::MlDsa(key) => Ok(Key::akp_verify_public(
+                self.alg,
+                aws_lc_rs::signature::KeyPair::public_key(key).as_ref(),
+                self.kid.as_deref(),
+            )),
         }
     }
 
@@ -579,6 +641,23 @@ impl RingSigner {
             key: RingSigningKey::Rsa { key_pair, padding },
         })
     }
+
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    fn ml_dsa_from_cose_key(key: &Key, alg: i64) -> Result<Self, Error> {
+        key.require_integer_kty(iana::KeyTypeAKP)?;
+        let expected_pub = key.required_bytes(iana::AKPKeyParameterPub, "pub")?;
+        let seed = key.required_bytes(iana::AKPKeyParameterPriv, "priv")?;
+        let signer = Self::ml_dsa_from_seed(alg, seed, key.kid_owned()?)?;
+        let derived_pub = signer
+            .public_key()
+            .expect("ML-DSA signer always exposes a public key");
+        if expected_pub != derived_pub {
+            return Err(Error::custom(
+                "COSE_Key AKP pub does not match ML-DSA private seed (RFC 9964 §7.4)",
+            ));
+        }
+        Ok(signer)
+    }
 }
 
 impl Signer for RingSigner {
@@ -615,6 +694,15 @@ impl Signer for RingSigner {
                     .map_err(|_| Error::custom("RSA signing failed"))?;
                 Ok(signature)
             }
+            #[cfg(feature = "crypto-aws-lc-rs")]
+            RingSigningKey::MlDsa(key) => {
+                let mut signature = vec![0; key.algorithm().signature_len()];
+                let written = key
+                    .sign(data, &mut signature)
+                    .map_err(|_| Error::custom("ML-DSA signing failed"))?;
+                signature.truncate(written);
+                Ok(signature)
+            }
         }
     }
 }
@@ -631,8 +719,13 @@ pub struct RingVerifier {
 enum RingVerificationKey {
     Ed25519(Vec<u8>),
     Ecdsa(Vec<u8>),
-    RsaComponents { n: Vec<u8>, e: Vec<u8> },
+    RsaComponents {
+        n: Vec<u8>,
+        e: Vec<u8>,
+    },
     RsaDer(Vec<u8>),
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    MlDsa(Vec<u8>),
 }
 
 impl RingVerifier {
@@ -683,6 +776,15 @@ impl RingVerifier {
                     alg,
                     key.required_bytes(iana::RSAKeyParameterN, "n")?,
                     key.required_bytes(iana::RSAKeyParameterE, "e")?,
+                    key.kid_owned()?,
+                )
+            }
+            #[cfg(feature = "crypto-aws-lc-rs")]
+            iana::AlgorithmML_DSA_44 | iana::AlgorithmML_DSA_65 | iana::AlgorithmML_DSA_87 => {
+                key.require_integer_kty(iana::KeyTypeAKP)?;
+                Self::ml_dsa(
+                    alg,
+                    key.required_bytes(iana::AKPKeyParameterPub, "pub")?,
                     key.kid_owned()?,
                 )
             }
@@ -747,6 +849,30 @@ impl RingVerifier {
         })
     }
 
+    /// Creates an ML-DSA verifier from raw FIPS 204 / RFC 9964 public-key bytes.
+    ///
+    /// Available when the `crypto-aws-lc-rs` feature is enabled (including when
+    /// combined with `crypto-ring`).
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    pub fn ml_dsa(alg: i64, public_key: &[u8], kid: Option<Vec<u8>>) -> Result<Self, Error> {
+        let verification_alg = ml_dsa_verification_algorithm(alg)?;
+        let expected_len = ml_dsa_signing_algorithm(alg)?.public_key_len();
+        if public_key.len() != expected_len {
+            return Err(Error::custom(format!(
+                "ML-DSA public key must be {expected_len} bytes, got {}",
+                public_key.len()
+            )));
+        }
+        aws_lc_rs::signature::UnparsedPublicKey::new(verification_alg, public_key)
+            .parse()
+            .map_err(|_| Error::custom("invalid ML-DSA public key"))?;
+        Ok(Self {
+            alg,
+            kid,
+            key: RingVerificationKey::MlDsa(public_key.to_vec()),
+        })
+    }
+
     /// Exports this verifier as a public COSE_Key.
     ///
     /// The result round-trips through [`RingVerifier::from_cose_key`].
@@ -767,6 +893,12 @@ impl RingVerifier {
                 let (n, e) = rsa_public_key_from_der(der)?;
                 Ok(rsa_public_cose_key(self.alg, n, e, self.kid.as_deref()))
             }
+            #[cfg(feature = "crypto-aws-lc-rs")]
+            RingVerificationKey::MlDsa(public_key) => Ok(Key::akp_verify_public(
+                self.alg,
+                public_key,
+                self.kid.as_deref(),
+            )),
         }
     }
 
@@ -810,6 +942,13 @@ impl Verifier for RingVerifier {
                 signature::UnparsedPublicKey::new(algorithm, der)
                     .verify(data, signature)
                     .map_err(|_| Error::verify("RSA signature mismatch"))
+            }
+            #[cfg(feature = "crypto-aws-lc-rs")]
+            RingVerificationKey::MlDsa(public_key) => {
+                let algorithm = ml_dsa_verification_algorithm(self.alg)?;
+                aws_lc_rs::signature::UnparsedPublicKey::new(algorithm, public_key)
+                    .verify(data, signature)
+                    .map_err(|_| Error::verify("ML-DSA signature mismatch"))
             }
         }
     }
@@ -873,6 +1012,30 @@ fn require_ed25519_alg(alg: i64) -> Result<(), Error> {
         Ok(())
     } else {
         Err(unsupported_alg("Ed25519", alg))
+    }
+}
+
+#[cfg(feature = "crypto-aws-lc-rs")]
+fn ml_dsa_signing_algorithm(
+    alg: i64,
+) -> Result<&'static aws_lc_rs::signature::PqdsaSigningAlgorithm, Error> {
+    match alg {
+        iana::AlgorithmML_DSA_44 => Ok(&aws_lc_rs::signature::ML_DSA_44_SIGNING),
+        iana::AlgorithmML_DSA_65 => Ok(&aws_lc_rs::signature::ML_DSA_65_SIGNING),
+        iana::AlgorithmML_DSA_87 => Ok(&aws_lc_rs::signature::ML_DSA_87_SIGNING),
+        _ => Err(unsupported_alg("ML-DSA signing", alg)),
+    }
+}
+
+#[cfg(feature = "crypto-aws-lc-rs")]
+fn ml_dsa_verification_algorithm(
+    alg: i64,
+) -> Result<&'static aws_lc_rs::signature::PqdsaVerificationAlgorithm, Error> {
+    match alg {
+        iana::AlgorithmML_DSA_44 => Ok(&aws_lc_rs::signature::ML_DSA_44),
+        iana::AlgorithmML_DSA_65 => Ok(&aws_lc_rs::signature::ML_DSA_65),
+        iana::AlgorithmML_DSA_87 => Ok(&aws_lc_rs::signature::ML_DSA_87),
+        _ => Err(unsupported_alg("ML-DSA verification", alg)),
     }
 }
 
