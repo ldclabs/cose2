@@ -152,13 +152,6 @@ impl Key {
         }
     }
 
-    #[cfg(any(
-        feature = "crypto-ring",
-        feature = "crypto-aws-lc-rs",
-        feature = "crypto-ed25519-dalek",
-        feature = "crypto-aes-gcm",
-        feature = "crypto-ml-dsa"
-    ))]
     pub(crate) fn require_integer_kty(&self, expected: i64) -> Result<(), Error> {
         match self.kty()? {
             Some(Label::Int(kty)) if kty == expected => Ok(()),
@@ -308,12 +301,16 @@ impl Key {
     }
 
     /// Returns the AKP public key bytes (`pub`, label -1), if present.
+    /// Returns an error for other key types, which assign different meanings to -1.
     pub fn akp_pub(&self) -> Result<Option<&[u8]>, Error> {
+        self.require_integer_kty(iana::KeyTypeAKP)?;
         self.0.get_bytes(iana::AKPKeyParameterPub)
     }
 
     /// Returns the AKP private key bytes (`priv`, label -2), if present.
+    /// Returns an error for other key types.
     pub fn akp_priv(&self) -> Result<Option<&[u8]>, Error> {
+        self.require_integer_kty(iana::KeyTypeAKP)?;
         self.0.get_bytes(iana::AKPKeyParameterPriv)
     }
 
@@ -464,33 +461,39 @@ impl Key {
         let _ = self.kid()?;
         let _ = self.base_iv()?;
         if kty == Label::Int(iana::KeyTypeAKP) {
-            if alg.is_none() {
-                return Err(Error::Custom(
-                    "AKP COSE_Key is missing required alg (RFC 9964 §3)".into(),
-                ));
-            }
-            match self.akp_pub()? {
-                Some(pub_key) if !pub_key.is_empty() => {}
-                Some(_) => {
-                    return Err(Error::Custom(
-                        "AKP COSE_Key pub parameter must not be empty".into(),
-                    ));
-                }
-                None => {
-                    return Err(Error::Custom(
-                        "AKP COSE_Key is missing required pub parameter (RFC 9964 §3)".into(),
-                    ));
-                }
-            }
-            if let Some(priv_key) = self.akp_priv()? {
-                if priv_key.is_empty() {
-                    return Err(Error::Custom(
-                        "AKP COSE_Key priv parameter must not be empty".into(),
-                    ));
-                }
-            }
+            let alg = alg.ok_or_else(|| Error::custom("AKP COSE_Key is missing required alg"))?;
+            self.validate_akp_parameters(&alg)?;
         }
         Ok(())
+    }
+
+    /// Checks the wire representation without requiring a cryptographic backend.
+    pub(crate) fn validate_akp_parameters(&self, alg: &Label) -> Result<&[u8], Error> {
+        let public = self
+            .0
+            .get_bytes(iana::AKPKeyParameterPub)?
+            .ok_or_else(|| Error::custom("AKP COSE_Key is missing required pub parameter"))?;
+        let private = self.0.get_bytes(iana::AKPKeyParameterPriv)?;
+        if public.is_empty() || private == Some(&[]) {
+            return Err(Error::custom("AKP COSE_Key parameters must not be empty"));
+        }
+        let public_len = match alg {
+            Label::Int(iana::AlgorithmML_DSA_44) => 1312,
+            Label::Int(iana::AlgorithmML_DSA_65) => 1952,
+            Label::Int(iana::AlgorithmML_DSA_87) => 2592,
+            _ => return Ok(public),
+        };
+        if public.len() != public_len {
+            return Err(Error::custom(format!(
+                "ML-DSA public key must be {public_len} bytes"
+            )));
+        }
+        if private.is_some_and(|seed| seed.len() != 32) {
+            return Err(Error::custom(
+                "ML-DSA private seed must be 32 bytes (RFC 9964 §4)",
+            ));
+        }
+        Ok(public)
     }
 }
 

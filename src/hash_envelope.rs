@@ -42,11 +42,13 @@ impl HashEnvelope {
         self
     }
 
-    /// Writes the RFC 9995 Hash Envelope parameters into a protected header.
+    /// Replaces the RFC 9995 Hash Envelope parameters in a protected header.
+    /// Omitted optional parameters are removed from the header.
     ///
-    /// Rejects protected headers that already carry `content type` (label 3),
-    /// which RFC 9995 §4 forbids in Hash Envelopes.
+    /// Checks the hash identifier against this crate's registered COSE hash
+    /// algorithms. An optional parameter listed in `crit` must be supplied.
     pub fn apply_to_protected(&self, protected: &mut Header) -> Result<(), Error> {
+        validate_hash_alg(self.hash_alg)?;
         if protected.contains_key(iana::HeaderParameterContentType) {
             return Err(Error::Custom(
                 "COSE Hash Envelope must not carry content type (label 3)".into(),
@@ -60,12 +62,27 @@ impl HashEnvelope {
                 ));
             }
         }
+        if let Some(crit) = protected.crit()? {
+            if (self.preimage_content_type.is_none()
+                && crit.contains(&iana::HeaderParameterPreimageContentType.into()))
+                || (self.payload_location.is_none()
+                    && crit.contains(&iana::HeaderParameterPayloadLocation.into()))
+            {
+                return Err(Error::custom(
+                    "cannot remove a critical Hash Envelope parameter",
+                ));
+            }
+        }
         protected.set_payload_hash_alg(self.hash_alg);
         if let Some(content_type) = &self.preimage_content_type {
             protected.set_preimage_content_type(content_type.clone());
+        } else {
+            protected.remove(iana::HeaderParameterPreimageContentType);
         }
         if let Some(location) = &self.payload_location {
             protected.set_payload_location(location.clone());
+        } else {
+            protected.remove(iana::HeaderParameterPayloadLocation);
         }
         Ok(())
     }
@@ -77,6 +94,9 @@ impl HashEnvelope {
     /// - `payload-hash-alg` (258) MUST be in `protected` and MUST NOT be in `unprotected`.
     /// - `preimage-content-type` (259) and `payload-location` (260) MUST NOT be in `unprotected`.
     /// - `content type` (3) MUST NOT be in either `protected` or `unprotected`.
+    ///
+    /// Returns an error for a hash identifier outside this crate's COSE hash
+    /// registry. [`Header::payload_hash_alg`] exposes the raw identifier.
     pub fn from_headers(protected: &Header, unprotected: &Header) -> Result<Self, Error> {
         for (label, name) in [
             (iana::HeaderParameterPayloadHashAlg, "payload-hash-alg"),
@@ -106,6 +126,7 @@ impl HashEnvelope {
                 "COSE Hash Envelope is missing protected payload-hash-alg (label 258)".into(),
             )
         })?;
+        validate_hash_alg(hash_alg)?;
         let preimage_content_type = protected.preimage_content_type()?;
         let payload_location = protected.payload_location()?.map(ToOwned::to_owned);
 
@@ -114,5 +135,25 @@ impl HashEnvelope {
             preimage_content_type,
             payload_location,
         })
+    }
+}
+
+fn validate_hash_alg(alg: i64) -> Result<(), Error> {
+    match alg {
+        iana::AlgorithmSHA_1
+        | iana::AlgorithmSHA_256_64
+        | iana::AlgorithmSHA_256
+        | iana::AlgorithmSHA_512_256
+        | iana::AlgorithmSHA_384
+        | iana::AlgorithmSHA_512
+        | iana::AlgorithmSHAKE128
+        | iana::AlgorithmSHAKE256
+        | iana::AlgorithmTurboSHAKE128
+        | iana::AlgorithmTurboSHAKE256
+        | iana::AlgorithmKT128
+        | iana::AlgorithmKT256 => Ok(()),
+        _ => Err(Error::custom(format!(
+            "unsupported COSE Hash Envelope hash algorithm {alg}"
+        ))),
     }
 }

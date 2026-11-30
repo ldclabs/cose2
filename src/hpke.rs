@@ -61,22 +61,45 @@ impl HpkeHeaderLabels {
             ));
         }
         for (label, name) in [(&self.ek, "ek"), (&self.psk_id, "psk_id")] {
-            if matches!(
-                label,
-                Label::Int(
-                    iana::HeaderParameterReserved
-                        | iana::HeaderParameterAlg
-                        | iana::HeaderParameterCrit
-                        | iana::HeaderParameterContentType
-                        | iana::HeaderParameterKid
-                        | iana::HeaderParameterIV
-                        | iana::HeaderParameterPartialIV
-                )
-            ) {
+            if !can_be_hpke_label(label) {
                 return Err(Error::Custom(format!(
                     "COSE-HPKE {name} label {label} collides with a reserved RFC 9052 header parameter"
                 )));
             }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn can_be_hpke_label(label: &Label) -> bool {
+    label != &Label::Int(iana::HeaderParameterReserved) && !crate::is_understood_header(label)
+}
+
+/// Inputs outside the authenticated protected header that must still identify
+/// the same recipient when an external Seal operation completes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreparedHpkeHeaders {
+    labels: HpkeHeaderLabels,
+    unprotected_kid: Option<Box<[u8]>>,
+}
+
+impl PreparedHpkeHeaders {
+    pub(crate) fn new(labels: &HpkeHeaderLabels, unprotected: &Header) -> Result<Self, Error> {
+        Ok(Self {
+            labels: labels.clone(),
+            unprotected_kid: unprotected.kid()?.map(Into::into),
+        })
+    }
+
+    pub(crate) fn check(
+        &self,
+        labels: &HpkeHeaderLabels,
+        unprotected: &Header,
+    ) -> Result<(), Error> {
+        if &self.labels != labels || self.unprotected_kid.as_deref() != unprotected.kid()? {
+            return Err(Error::invalid_state(
+                "COSE-HPKE header labels or kid changed after preparation",
+            ));
         }
         Ok(())
     }
@@ -89,6 +112,26 @@ pub struct HpkeSealed {
     pub enc: Vec<u8>,
     /// Sealed ciphertext (`ct`), written to the message or recipient ciphertext.
     pub ciphertext: Vec<u8>,
+}
+
+impl HpkeSealed {
+    /// Adds Seal output to headers already checked for HPKE placement and bucket conflicts.
+    pub(crate) fn attach(
+        self,
+        unprotected: &mut Header,
+        labels: &HpkeHeaderLabels,
+    ) -> Result<Vec<u8>, Error> {
+        if self.enc.is_empty() {
+            return Err(Error::custom(
+                "COSE-HPKE encapsulated key (ek) must not be empty",
+            ));
+        }
+        if self.ciphertext.is_empty() {
+            return Err(Error::custom("COSE-HPKE Seal returned empty ciphertext"));
+        }
+        unprotected.insert(labels.ek.clone(), Value::Bytes(self.enc));
+        Ok(self.ciphertext)
+    }
 }
 
 /// Inputs prepared for an external or async COSE-HPKE Seal operation.
@@ -135,7 +178,8 @@ pub trait HpkeSealer {
 
     /// The HPKE pre-shared key identifier (`psk_id`) when using `mode_psk`.
     ///
-    /// Returning `None` selects `mode_base` and rejects any `psk_id` header.
+    /// Use a non-empty identifier for `mode_psk`. Returning `None` selects
+    /// `mode_base` and rejects any `psk_id` header.
     fn psk_id(&self) -> Option<&[u8]> {
         None
     }
@@ -155,7 +199,8 @@ pub trait HpkeOpener {
         None
     }
 
-    /// The key identifier matched against the message or recipient `kid`, if any.
+    /// The key identifier matched against the message or recipient `kid`
+    /// when both are present.
     fn kid(&self) -> Option<&[u8]> {
         None
     }
@@ -330,12 +375,10 @@ impl<'de> Deserialize<'de> for HpkeRecipientStructure {
     }
 }
 
-pub(crate) fn validate_hpke_header_placement(
+pub(crate) fn validate_hpke_common_headers(
     protected: &Header,
     unprotected: &Header,
-    labels: &HpkeHeaderLabels,
 ) -> Result<(), Error> {
-    labels.validate()?;
     if protected.contains_key(iana::HeaderParameterIV)
         || unprotected.contains_key(iana::HeaderParameterIV)
         || protected.contains_key(iana::HeaderParameterPartialIV)
@@ -350,6 +393,16 @@ pub(crate) fn validate_hpke_header_placement(
             "COSE-HPKE alg header parameter must be protected".into(),
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn validate_hpke_header_placement(
+    protected: &Header,
+    unprotected: &Header,
+    labels: &HpkeHeaderLabels,
+) -> Result<(), Error> {
+    labels.validate()?;
+    validate_hpke_common_headers(protected, unprotected)?;
     if protected.contains_key(labels.ek.clone()) {
         return Err(Error::Custom(
             "COSE-HPKE ek header parameter must be unprotected".into(),
@@ -360,7 +413,29 @@ pub(crate) fn validate_hpke_header_placement(
             "COSE-HPKE psk_id header parameter must be protected".into(),
         ));
     }
+    require_nonempty_psk_id(protected.get_bytes(labels.psk_id.clone())?)?;
     Ok(())
+}
+
+fn require_nonempty_psk_id(psk_id: Option<&[u8]>) -> Result<(), Error> {
+    if psk_id == Some(&[]) {
+        return Err(Error::custom(
+            "COSE-HPKE mode_psk requires a non-empty psk_id",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn checked_kid<'a>(
+    protected: &'a Header,
+    unprotected: &'a Header,
+    expected: Option<&[u8]>,
+) -> Result<Option<&'a [u8]>, Error> {
+    let kid = crate::util::header_bytes(protected, unprotected, iana::HeaderParameterKid)?;
+    if crate::util::kid_match_rank(kid, expected).is_none() {
+        return Err(Error::custom("COSE-HPKE recipient kid mismatch"));
+    }
+    Ok(kid)
 }
 
 pub(crate) fn prepare_hpke_headers(
@@ -373,6 +448,8 @@ pub(crate) fn prepare_hpke_headers(
     psk_id: Option<&[u8]>,
 ) -> Result<Vec<u8>, Error> {
     validate_hpke_header_placement(protected, unprotected, labels)?;
+    require_nonempty_psk_id(psk_id)?;
+    let has_kid = checked_kid(protected, unprotected, kid)?.is_some();
 
     if let Some(alg) = alg {
         match protected.alg()? {
@@ -390,7 +467,7 @@ pub(crate) fn prepare_hpke_headers(
     }
 
     if let Some(kid) = kid {
-        if protected.kid()?.is_none() && unprotected.kid()?.is_none() {
+        if !has_kid {
             if kid_in_protected {
                 protected.set_kid(kid.to_vec());
             } else {
@@ -425,22 +502,6 @@ pub(crate) fn prepare_hpke_headers(
 
     validate_header_buckets(protected, unprotected)?;
     encode_protected(protected)
-}
-
-pub(crate) fn set_hpke_ek(
-    protected: &Header,
-    unprotected: &mut Header,
-    labels: &HpkeHeaderLabels,
-    enc: Vec<u8>,
-) -> Result<(), Error> {
-    if enc.is_empty() {
-        return Err(Error::Custom(
-            "COSE-HPKE encapsulated key (ek) must not be empty".into(),
-        ));
-    }
-    validate_hpke_header_placement(protected, unprotected, labels)?;
-    unprotected.insert(labels.ek.clone(), Value::Bytes(enc));
-    validate_header_buckets(protected, unprotected)
 }
 
 pub(crate) fn extract_hpke_decryption_headers<'a>(

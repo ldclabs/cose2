@@ -1,31 +1,23 @@
 # AGENTS.md
 
-Guidance for AI coding agents working **in this repository**. If you are an
-agent trying to **use `cose2` as a dependency**, read
-[docs/agent-guide.md](docs/agent-guide.md) first — it has the per-task API
-decision table and the protocol rules you should not guess.
+This guide is for contributors to this workspace. For application code, start
+with the [consumer API guide](docs/agent-guide.md). For ML-DSA providers, AKP
+keys, Hash Envelopes and COSE-HPKE, consult the [post-quantum guide](docs/post-quantum.md).
 
-## What this is
+## Workspace
 
-This workspace contains two crates:
-
-- `cose2`: COSE ([RFC 9052][cose]) and CWT ([RFC 8392][cwt]), built on
-  [`cbor2`][cbor2]. It models wire structures and delegates cryptography to
-  caller-supplied traits. Its default build has **no cryptographic dependencies**.
-- `sd-cwt`: selective-disclosure helpers implementing
-  `draft-ietf-spice-sd-cwt-08`. It depends on `cose2` and uses SHA-256 for
-  disclosure hashing. Read [sd-cwt/README.md](sd-cwt/README.md) for its protocol
-  boundaries.
-
-- Edition 2021, MSRV **1.89** (`rust-version` in `Cargo.toml`).
-- `cose2` has `#![forbid(unsafe_code)]`; keep all repository code safe Rust.
+- `cose2` implements [COSE][cose] and [CWT][cwt] on [`cbor2`][cbor2]. The
+  default dependency graph is crypto-free. Callers provide cryptography
+  through traits or opt into a backend.
+- `sd-cwt` implements `draft-ietf-spice-sd-cwt-08` on `cose2` and uses SHA-256
+  for disclosure hashing. Its protocol boundaries are in the [SD-CWT guide](sd-cwt/README.md).
+- Both crates use Rust 2021 with MSRV **1.89**. Keep repository code in safe Rust.
 
 ## Setup and verification
 
-There is no codegen or build step beyond Cargo. Use `--workspace` to include
-`sd-cwt`; Cargo commands at the repository root otherwise default to `cose2`.
-The release scripts and their tests require Python 3.11+ (`tomllib`). Run these
-before proposing changes; CI (`.github/workflows/ci.yml`) runs the same set:
+Cargo builds both crates directly. At the root, use `--workspace` to include
+`sd-cwt`. The release scripts and their tests require Python 3.11+ for
+`tomllib`. Run the same baseline checks as [CI](.github/workflows/ci.yml).
 
 ```sh
 cargo fmt --all --check
@@ -36,7 +28,7 @@ RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps
 python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
-Quick example smoke test:
+Runnable smoke tests cover custom crypto, ring, pure-Rust ML-DSA and SD-CWT.
 
 ```sh
 cargo run --example custom_crypto_traits
@@ -45,20 +37,19 @@ cargo run --example sign1_ml_dsa --features crypto-ml-dsa
 cargo run -p sd-cwt --example basic
 ```
 
-`--all-targets` does not run doctests; keep the separate `--doc` command.
-For changes affecting feature gates or providers, also lint and test the
-affected backend alone. In particular, `--all-features` never exercises the
-classical aws-lc-rs arms because ring takes precedence for classical algorithms
-(while `crypto-aws-lc-rs` additively enables ML-DSA):
+Keep the separate `--doc` run because `--all-targets` skips doctests. For
+provider or feature-gate changes, lint and test the affected backend on its
+own. The all-features build selects ring for classical algorithms, so the
+aws-lc-rs classical paths need an isolated build.
 
 ```sh
 cargo clippy -p cose2 --no-default-features --features crypto-aws-lc-rs --all-targets -- -D warnings
 cargo test -p cose2 --no-default-features --features crypto-aws-lc-rs --all-targets
 ```
 
-Use the same commands with `crypto-ml-dsa`, `crypto-ed25519-dalek`, or
-`crypto-aes-gcm` for their standalone builds. Other checks, when the affected
-area warrants them:
+Substitute `crypto-ring`, `crypto-ml-dsa`, `crypto-ed25519-dalek` or
+`crypto-aes-gcm` for other isolated builds. Run the following checks when the
+affected area warrants them.
 
 ```sh
 cargo +1.89 test --workspace --all-targets --all-features
@@ -69,60 +60,39 @@ cargo llvm-cov --workspace --all-targets --all-features --fail-under-lines 85
 ```
 
 The default `cose2` dependency tree must not contain `ring`, `aws-lc-rs`,
-`ed25519-dalek`, `aes-gcm`, or `ml-dsa`. Fuzz-target compilation is a build
-check, not a fuzzing run. CI also checks package contents, RustSec advisories
-and the IANA algorithm registry; report which checks actually ran.
+`ed25519-dalek`, `aes-gcm`, or `ml-dsa`. CI also checks package contents,
+RustSec advisories and the IANA registries. Report which checks ran and
+distinguish fuzz-target compilation from a fuzzing run.
 
 ## Feature flags
 
-- `default = []` — no crypto backend. The pluggable traits are always available.
-- `crypto-ring` — `ring`-based `RingSigner` / `RingVerifier` / `RingMacer` /
-  `RingEncryptor` (module `crypto`).
-- `crypto-aws-lc-rs` — the same providers backed by `aws-lc-rs` instead of
-  `ring`, plus ML-DSA-44/65/87 (RFC 9964) support on `RingSigner` /
-  `RingVerifier`. The two backends share `src/crypto.rs` via a
-  `use ring as backend` / `use aws_lc_rs as backend` alias; a handful of API
-  differences are bridged with `#[cfg]` arms. When both features are enabled,
-  `crypto-ring` wins for classical algorithms while ML-DSA remains strictly
-  additive behind `#[cfg(feature = "crypto-aws-lc-rs")]`.
-- `crypto` — aggregate alias that currently enables `crypto-ring`.
-- `crypto-ml-dsa` — standalone pure-Rust `MlDsaSigner` / `MlDsaVerifier`
-  (module `ml_dsa`, RFC 9964 / FIPS 204), defaulting to hedged signing with
-  explicit deterministic signing APIs.
-- `crypto-ed25519-dalek` — standalone `Ed25519Signer` / `Ed25519Verifier`
-  (module `ed25519`).
-- `crypto-aes-gcm` — standalone `AesGcmEncryptor` (module `aes_gcm`).
+| Feature | Implementation |
+| --- | --- |
+| `default = []` | Wire formats, validation and pluggable traits. |
+| `crypto-ring` or `crypto` | `RingSigner`, `RingVerifier`, `RingMacer` and `RingEncryptor` in `src/crypto.rs`. |
+| `crypto-aws-lc-rs` | The shared providers plus ML-DSA on `RingSigner` and `RingVerifier`. With both backends enabled, ring handles classical algorithms and aws-lc-rs still handles ML-DSA. |
+| `crypto-ml-dsa` | Pure-Rust `MlDsaSigner` and `MlDsaVerifier` in `src/ml_dsa.rs`. Hedged signing is the default, with explicit deterministic APIs. |
+| `crypto-ed25519-dalek` | `Ed25519Signer` and `Ed25519Verifier` in `src/ed25519.rs`. |
+| `crypto-aes-gcm` | `AesGcmEncryptor` in `src/aes_gcm.rs`. |
 
 ## Repository layout
 
-| Path                                                          | Contents                                                                  |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| `src/lib.rs`                                                  | Crate root and public re-exports.                                         |
-| `src/iana.rs`                                                 | IANA constants for algorithms, key parameters, claims and tags.           |
-| `src/label.rs`, `src/map.rs`                                  | `Label` (`int`/`tstr`) and the shared `CoseMap`.                          |
-| `src/header.rs`, `src/key.rs`                                 | `Header`; `Key` (incl. AKP + RFC 9679 thumbprints) / `KeySet`.            |
-| `src/hash_envelope.rs`                                        | RFC 9995 `HashEnvelope` protected-header helper and validator.            |
-| `src/hpke.rs`                                                 | COSE-HPKE (`draft-ietf-cose-hpke-27`) traits, labels and `Recipient_structure`. |
-| `src/sign1.rs`, `src/sign.rs`                                 | `Sign1Message`; `SignMessage` / `Signature`.                              |
-| `src/mac0.rs`, `src/mac.rs`                                   | `Mac0Message`; `MacMessage`.                                              |
-| `src/encrypt0.rs`, `src/encrypt.rs`                           | `Encrypt0Message` (incl. COSE-HPKE); `EncryptMessage`.                    |
-| `src/recipient.rs`, `src/context.rs`                          | `Recipient` (incl. COSE-HPKE); `KdfContext` / `PartyInfo` / `SuppPubInfo`. |
-| `src/traits.rs`                                               | `Signer` / `Verifier` / `Macer` / `Encryptor`.                            |
-| `src/cwt.rs`                                                  | `Claims`, `Audience`, `NumericDate`, `ClaimsMap` and `Validator`.         |
-| `src/crypto.rs`                                               | Shared ring/aws-lc-rs providers (incl. additive aws-lc-rs ML-DSA).        |
-| `src/ml_dsa.rs`, `src/ed25519.rs`, `src/aes_gcm.rs`           | Standalone cryptographic providers (`crypto-ml-dsa`, dalek, aes-gcm).       |
-| `src/strict.rs`, `src/countersign.rs`                         | Strict CBOR checks; legacy full countersignatures.                        |
-| `src/error.rs`, `src/tag.rs`, `src/util.rs`                   | Errors, CBOR-tag handling and message helpers.                            |
-| `tests/hardening.rs`, `tests/validation_state.rs`             | Protocol, mutable-state and decoder regressions.                          |
-| `tests/pqc_extensions.rs`, `tests/common/rfc9964_vectors.rs`  | RFC 9964, RFC 9679, RFC 9995, COSE-HPKE and cross-backend tests.          |
-| `tests/rfc_examples.rs`, `tests/crypto_*.rs`                  | RFC vectors and backend coverage (incl. `tests/crypto_ml_dsa.rs`).        |
-| `fuzz/fuzz_targets/`                                          | COSE decode and SD-CWT fuzz targets; separate Cargo workspace.            |
-| `scripts/check_iana_algorithms.py`                            | Compare IANA algorithms, key types and key/header-alg params vs XML.      |
-| `scripts/publish_crates.py`, `scripts/test_*.py`              | Repeatable publishing and mocked script unit tests.                       |
-| `examples/`, `docs/`                                          | Runnable examples, consumer guide and migration notes.                    |
+| Area | Paths |
+| --- | --- |
+| Public API and registered labels | `src/lib.rs`, `src/traits.rs`, `src/iana.rs` |
+| Headers, keys and shared CBOR maps | `src/header.rs`, `src/key.rs`, `src/label.rs`, `src/map.rs` |
+| Signing, MAC and Hash Envelope | `src/sign1.rs`, `src/sign.rs`, `src/mac0.rs`, `src/mac.rs`, `src/hash_envelope.rs` |
+| Encryption, recipients, HPKE and KDF context | `src/encrypt0.rs`, `src/encrypt.rs`, `src/recipient.rs`, `src/hpke.rs`, `src/context.rs` |
+| CWT claims and validation | `src/cwt.rs` |
+| Strict decoding, tags, legacy countersignatures and message helpers | `src/strict.rs`, `src/tag.rs`, `src/countersign.rs`, `src/util.rs`, `src/error.rs` |
+| Protocol and mutable-state regressions | `tests/hardening.rs`, `tests/validation_state.rs`, `tests/rfc_examples.rs` |
+| PQC vectors and provider tests | `tests/pqc_extensions.rs`, `tests/common/rfc9964_vectors.rs`, `tests/crypto_*.rs` |
+| Fuzz targets in a separate workspace | `fuzz/fuzz_targets/` |
+| IANA checks and release tooling | `scripts/check_iana_algorithms.py`, `scripts/publish_crates.py`, `scripts/test_*.py` |
+| Runnable examples, consumer guides and migration notes | `examples/`, `docs/` |
 
-`sd-cwt` keeps its public API at the crate root; its processing modules are
-private. Preserve the root re-exports when moving code:
+`sd-cwt` keeps its public API at the crate root and its processing modules
+private. Preserve the root re-exports when moving code.
 
 | Path                                               | Contents                                                                                    |
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------- |
@@ -135,24 +105,22 @@ private. Preserve the root re-exports when moving code:
 
 ## Invariants to preserve
 
-Do not regress these — they are correctness/compatibility contracts, and several
-are load-bearing for cryptographic soundness:
-
 1. **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 2. **The default `cose2` build stays crypto-free.** Crypto dependencies belong
    behind the backend feature flags. The companion `sd-cwt` crate's SHA-256
    dependency is intentional.
 3. **Reuse decoded protected-header bytes verbatim.** The raw protected header
    captured on decode is fed back into `Sig_structure` / `MAC_structure` /
-   `Enc_structure` so signatures over non-canonical encodings still verify. Do
-   not re-encode it.
+   `Enc_structure` and the HPKE `Recipient_structure`. Preserve the original
+   protected byte string even when the decoded map has a nonpreferred encoding.
 4. **Newly built protected headers and keys serialize canonically** (RFC 8949
-   §4.2.1) via `cbor2::to_canonical_vec`.
-5. **Message APIs generate no keys or encryption nonces.** Encryption takes a full
-   `IV`, or a `Partial IV` combined with `Encryptor::base_iv`. Optional signing
-   backends use their own RNG for ECDSA/RSA signature operations.
-6. **`external_aad: None` means an empty byte string**, not "ignore AAD". It must
-   match on create and verify/decrypt.
+   §4.2.1). `CoseMap::to_vec` must match `cbor2::to_canonical_vec` byte for byte.
+5. **Applications supply their keys.** Symmetric encryption
+   takes a full `IV`, or a `Partial IV` combined with `Encryptor::base_iv`.
+   HPKE derives its nonce internally and rejects both IV headers. Signing
+   backends own any randomness required by the selected signing mode.
+6. **`external_aad: None` authenticates an empty byte string.** Use the same
+   AAD when creating and verifying or decrypting the message.
 7. **Detached payload / detached ciphertext are explicit APIs** (`*_detached*`).
    Do not hand-encode `nil` and call the embedded helpers.
 8. **Keep tests green and coverage high.** CI enforces the line threshold in
@@ -167,6 +135,28 @@ are load-bearing for cryptographic soundness:
 11. **Keep CWT wrappers outside claims.** `Claims::to_vec` encodes an untagged
     map; `message.to_cwt_vec()` emits `61(COSE_Tagged(...))`. The old
     `61(claims-map)` form has explicit legacy helpers.
+
+## Post-quantum protocol rules
+
+- **AKP keys.** Interpret labels `-1` and `-2` only after checking `kty = 7`.
+  For ML-DSA-44/65/87, validate public-key lengths of 1,312/1,952/2,592 bytes
+  and a 32-byte seed when `priv` is present, including in the default build.
+  Signing-key providers also check that `pub` matches the key derived from
+  `priv`. An AKP thumbprint covers `kty`, `alg` and `pub`.
+- **Hash Envelopes.** Require a recognized hash algorithm at protected label
+  258. Labels 259 and 260 are optional and protected. Reject `content type`
+  (3) in either bucket. Replacing metadata clears omitted optional parameters
+  and fails if doing so would remove a critical parameter.
+- **COSE-HPKE.** Follow draft-27 and keep tentative IANA values in fixtures or
+  caller configuration. `ek` is unprotected. A declared `alg` is protected and
+  can be omitted for an out-of-band suite. PSK mode requires a nonempty
+  protected `psk_id`. Base mode omits it. Check `kid` when both sides supply one.
+  Bind the protected recipient bytes and next-layer algorithm into HPKE `info`
+  for key encryption. Two-step operations must retain the prepared labels and
+  key ID, and reject incomplete Seal output before encoding.
+- **Verification.** Exercise the RFC 9964 Appendix A.2 vectors and both ML-DSA
+  backends for key import or signature changes. HPKE tests cover draft wire
+  examples, two-step operations and message round trips with a test provider.
 
 ## SD-CWT rules
 
@@ -223,19 +213,16 @@ cargo run --release -p sd-cwt --example benchmark_restore
 
 ## Adding a backend algorithm
 
-The provider→algorithm mapping lives in the helper functions at the bottom of
-`src/crypto.rs` (`hmac_algorithm`, `aead_algorithm`, `ecdsa_verification_algorithm`,
-`rsa_signing_algorithm`, `rsa_verification_algorithm`). Unsupported algorithms
-must return an explicit `unsupported_alg(...)` error rather than silently falling
-back to a different primitive. Add the algorithm to
-[docs/agent-guide.md](docs/agent-guide.md#crypto-ring-algorithm-recipes) and a
-round-trip test in `tests/crypto_ring.rs`.
+Use the algorithm mappings in `src/crypto.rs` for HMAC, AEAD, ECDSA, RSA
+and aws-lc-rs ML-DSA. Return an explicit error for an unsupported algorithm.
+Update the [provider recipes](docs/agent-guide.md#crypto-ring-algorithm-recipes)
+and add a round-trip test to the affected `tests/crypto_*.rs` suite. Run the
+isolated aws-lc-rs checks as well as the all-features suite for changes to
+the shared provider. Keep ML-DSA gated by `crypto-aws-lc-rs` even when
+`crypto-ring` is also enabled.
 
-`src/crypto.rs` is shared by both backends. When modifying it, run the isolated
-aws-lc-rs checks above as well as the all-features suite. Add backend-specific
-regressions to `tests/crypto_aws_lc_rs.rs` when needed. Ed25519 COSE private-key
-import requires both `d` and matching `x` for ring/aws-lc-rs; the standalone
-dalek importer can derive an omitted `x`.
+Ed25519 private-key import requires both `d` and matching `x` for ring and
+aws-lc-rs. The standalone dalek importer can derive an omitted `x`.
 
 ## Packaging and releases
 

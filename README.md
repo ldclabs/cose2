@@ -1,134 +1,115 @@
 # cose2
 
-CBOR Object Signing and Encryption ([COSE, RFC 9052][cose]) and CBOR Web Token
-([CWT, RFC 8392][cwt]) for Rust, built on [`cbor2`][cbor2] and its
-`#[derive(cbor2::Cbor)]` macro.
-
 [![crates.io](https://img.shields.io/crates/v/cose2.svg)](https://crates.io/crates/cose2)
 [![docs.rs](https://docs.rs/cose2/badge.svg)](https://docs.rs/cose2)
 
-`cose2` models the COSE wire structures and CWT claims and leaves the
-cryptography to you: signing, verification, MAC and content encryption are
-supplied through the [`Signer`], [`Verifier`], [`Macer`] and [`Encryptor`]
-traits, so the default build carries **no cryptographic dependencies**.
-Pick any crypto library (e.g. `ed25519-dalek`, `p256`, `aes-gcm`, `hmac`) and
-implement the relevant trait.
+`cose2` implements CBOR Object Signing and Encryption (COSE, RFC 9052) and
+CBOR Web Tokens (CWT, RFC 8392) for Rust 1.89 and later. It builds the wire
+structures and authenticated bytes with `cbor2`. The default build has **no
+cryptographic dependencies**. Supply a `Signer`, `Verifier`, `Macer` or
+`Encryptor`, or enable a built-in provider. [COSE][cose] · [CWT][cwt] · [`cbor2`][cbor2]
 
-Enable the optional `crypto-ring` feature (or the aggregate `crypto` feature)
-to use the built-in [`crypto`] module backed by [`ring`], or `crypto-aws-lc-rs`
-to back it with [`aws-lc-rs`] instead. Both backends expose the same providers
-and implement Ed25519/EdDSA, ESP256/ES256, ESP384/ES384, RS256/384/512,
-PS256/384/512, HMAC
-256/64, HMAC 256/256, HMAC 384/384, HMAC 512/512, A128GCM, A256GCM and
-ChaCha20/Poly1305. Enabling `crypto-aws-lc-rs` also adds post-quantum
-ML-DSA-44/65/87 (RFC 9964) support to `RingSigner`/`RingVerifier` even when
-`crypto-ring` is enabled for classical algorithms. Algorithms outside the
-backend's support are rejected at provider construction. When both backend
-features are enabled, `crypto-ring` takes precedence for classical algorithms.
-
-Alternatively, enable `crypto-ml-dsa` for a standalone pure-Rust ML-DSA-44/65/87
-`Signer`/`Verifier` (module [`ml_dsa`], defaulting to FIPS 204 hedged signing
-with optional deterministic signing), `crypto-ed25519-dalek` for a standalone
-Ed25519 `Signer`/`Verifier` (module [`ed25519`]) backed by [`ed25519-dalek`], or
-`crypto-aes-gcm` for an AES-GCM (`A128GCM`/`A256GCM`) `Encryptor` (module
-[`aes_gcm`]) backed by [`aes-gcm`] — all without a `ring`/`aws-lc-rs`
-dependency.
-
-- Typescript version: [https://github.com/ldclabs/cose-ts](https://github.com/ldclabs/cose-ts)
-- Golang version: [https://github.com/ldclabs/cose](https://github.com/ldclabs/cose)
-
-## Features
-
-- **Messages** — `COSE_Sign1`, `COSE_Sign`, `COSE_Mac0`, `COSE_Mac`,
-  `COSE_Encrypt0`, `COSE_Encrypt`, `COSE_recipient`.
-- **Keys & thumbprints** — `COSE_Key` objects (`Key`) and non-empty key sets
-  (`KeySet`) with typed accessors for `kty`, `kid`, `alg`, `key_ops`, `Base IV`,
-  RFC 9964 `AKP` (`kty = 7`) validation/accessors, and RFC 9679 / RFC 9964 §6
-  COSE Key Thumbprints (`thumbprint_input`, `thumbprint_with`,
-  `thumbprint_sha256`).
-- **Headers & Hash Envelope** — protected/unprotected `Header` maps with integer
-  or text labels and registry constants under [`iana`], including RFC 9995 COSE
-  Hash Envelope helpers (`HashEnvelope`) and legacy RFC 8152 full
-  countersignature parsing and verification.
-- **COSE-HPKE protocol layer** — pluggable [`HpkeSealer`]/[`HpkeOpener`] traits,
-  [`HpkeHeaderLabels`], deterministic [`HpkeRecipientStructure`], and sync/async
-  Integrated Encryption (`Encrypt0Message`) and Key Encryption (`Recipient`)
-  flows aligned with `draft-ietf-cose-hpke-27` without pre-allocating unassigned
-  IANA numbers.
-- **CWT** — typed [`cwt::Claims`], a label-keyed [`cwt::ClaimsMap`], and a
-  [`cwt::Validator`] for expiry, not-before, issued-at, issuer and audience.
-- **SD-CWT** — the workspace also includes [`sd-cwt`](sd-cwt/README.md), a
-  companion crate for selective-disclosure claims, `simple(59)`,
-  tag-60 redacted elements, `sd_claims`, and Holder/Verifier restoration.
-- **KDF context** — `KdfContext`, `PartyInfo`, `SuppPubInfo` (RFC 9053 §5.2).
-- **Tagging** — tagged or untagged COSE messages, with optional CWT and
-  self-described CBOR wrappers parsed semantically. `Claims::to_vec` emits the
-  untagged claims map used as a COSE payload; `message.to_cwt_vec()` emits the
-  RFC 8392 `61(COSE_Tagged(...))` envelope.
-- **Optional crypto** — `crypto-ring` or `crypto-aws-lc-rs` provides
-  `RingSigner`, `RingVerifier`, `RingMacer` and `RingEncryptor` implementations
-  behind a feature flag, backed by `ring` or `aws-lc-rs` respectively (with
-  ML-DSA-44/65/87 added whenever `crypto-aws-lc-rs` is enabled).
-  `BackendSigner`, `BackendVerifier`, `BackendMacer` and `BackendEncryptor`
-  provide backend-neutral aliases for new code.
-  `crypto-ml-dsa` adds pure-Rust `MlDsaSigner`/`MlDsaVerifier` (hedged default
-  plus deterministic mode), `crypto-ed25519-dalek` adds
-  `Ed25519Signer`/`Ed25519Verifier` backed by `ed25519-dalek`, and
-  `crypto-aes-gcm` adds `AesGcmEncryptor` backed by `aes-gcm`.
+The workspace includes `sd-cwt` for issuing, verifying and restoring
+selective-disclosure CWTs under draft-08. [SD-CWT guide](sd-cwt/README.md)
 
 ## Quick start
 
-```rust
-use cose2::{iana, Sign1Message, Signer, Verifier, Error};
+Sign a `COSE_Sign1` message and verify it with the public key. This example
+uses the standalone Ed25519 provider.
 
-// Plug in your own crypto. (This toy "signer" is for illustration only.)
-struct MySigner;
-impl Signer for MySigner {
-    fn alg(&self) -> Option<cose2::Label> { Some(iana::AlgorithmEdDSA.into()) }
-    fn kid(&self) -> Option<&[u8]> { Some(b"key-1") }
-    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, Error> { /* ... */ Ok(data.to_vec()) }
-}
-struct MyVerifier;
-impl Verifier for MyVerifier {
-    fn alg(&self) -> Option<cose2::Label> { Some(iana::AlgorithmEdDSA.into()) }
-    fn verify(&self, data: &[u8], sig: &[u8]) -> Result<(), Error> {
-        if sig == data { Ok(()) } else { Err(Error::verify("bad signature")) }
-    }
-}
-
-let mut msg = Sign1Message::new(Some(b"This is the content".to_vec()));
-let encoded = msg.sign_and_encode(&MySigner, None)?;
-
-let verified = Sign1Message::verify_and_decode(&MyVerifier, &encoded, None)?;
-assert_eq!(verified.payload.as_deref(), Some(&b"This is the content"[..]));
-# Ok::<(), cose2::Error>(())
+```sh
+cargo add cose2 --features crypto-ed25519-dalek
 ```
+
+```rust
+use cose2::{
+    ed25519::{Ed25519Signer, Ed25519Verifier},
+    Error, Sign1Message,
+};
+
+fn main() -> Result<(), Error> {
+    let seed = [7u8; 32]; // Example key. Load your own private seed in an application.
+    let signer = Ed25519Signer::from_secret_key(&seed, None)?;
+    let public_key = signer.to_cose_key()?;
+
+    let mut message = Sign1Message::new(Some(b"release manifest".to_vec()));
+    let wire = message.sign_and_encode(&signer, None)?;
+
+    let verifier = Ed25519Verifier::from_cose_key(&public_key)?;
+    let verified = Sign1Message::verify_and_decode(&verifier, &wire, None)?;
+    assert_eq!(
+        verified.payload.as_deref(),
+        Some(b"release manifest".as_slice())
+    );
+    Ok(())
+}
+```
+
+The second argument to `sign_and_encode` is external authenticated data (AAD).
+`None` authenticates an empty byte string. If you supply AAD, pass the same
+bytes to `verify_and_decode`.
+
+## Features
+
+| Cargo feature | Provider and supported operations |
+| --- | --- |
+| Default (`[]`) | COSE/CWT encoding, key and header validation, thumbprint inputs, Hash Envelopes and HPKE protocol helpers. Applications supply the cryptographic operations. |
+| `crypto-ring` or `crypto` | `crypto::{RingSigner, RingVerifier, RingMacer, RingEncryptor}` for Ed25519, ECDSA, RSA, HMAC, AES-GCM and ChaCha20/Poly1305. |
+| `crypto-aws-lc-rs` | The same provider types backed by AWS-LC, plus ML-DSA-44/65/87 signing and verification. |
+| `crypto-ml-dsa` | Pure-Rust `ml_dsa::{MlDsaSigner, MlDsaVerifier}` for all three ML-DSA parameter sets. Signing defaults to hedged mode and also supports deterministic signatures. |
+| `crypto-ed25519-dalek` | Standalone `ed25519::{Ed25519Signer, Ed25519Verifier}`. |
+| `crypto-aes-gcm` | Standalone `aes_gcm::AesGcmEncryptor` for A128GCM and A256GCM. |
+
+When both shared backends are enabled, ring handles classical algorithms and
+AWS-LC handles ML-DSA. The `Backend*` aliases let applications use either
+backend with the same imports. [Algorithm and key-parameter recipes][agent-recipes]
+
+For ML-DSA examples, AKP key formats, key thumbprints, Hash Envelopes and the
+COSE-HPKE draft implemented by this release, see the [post-quantum guide][pqc].
 
 ## Use the API by task
 
-| Task                       | Start with                                                                            | Notes                                                                                              |
-| -------------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| Sign one embedded payload  | `Sign1Message::sign_and_encode` / `Sign1Message::verify_and_decode`                   | The common COSE_Sign1 flow.                                                                        |
-| Sign one detached payload  | `Sign1Message::sign_detached_and_encode` / `Sign1Message::verify_detached_and_decode` | The wire payload is `nil`; carry the payload out of band.                                          |
-| Sign with multiple signers | `SignMessage`                                                                         | Each signer has its own `Signature`.                                                               |
-| MAC one payload            | `Mac0Message::compute_and_encode` / `Mac0Message::verify_and_decode`                  | Symmetric authentication without recipients.                                                       |
-| MAC with recipients        | `MacMessage`                                                                          | Recipient-layer cryptography stays application-owned.                                              |
-| Encrypt one payload        | `Encrypt0Message::encrypt_and_encode` / `Encrypt0Message::decrypt_and_decode`         | Requires a full `IV`, or `Partial IV` plus `Encryptor::base_iv`.                                   |
-| Encrypt with recipients    | `EncryptMessage`                                                                      | `cose2` validates recipient structure but does not wrap or agree the CEK.                          |
-| Async/remote signing       | `prepare_signature` / `prepare_signatures`, then `set_signature` / `set_signatures`   | Sign the returned `Sig_structure` bytes outside the synchronous trait.                             |
-| Async/remote MAC           | `prepare_tag` / `prepare_detached_tag`, then `set_tag`                                | MAC the returned `MAC_structure` bytes outside the synchronous trait.                              |
-| Async/remote encryption    | `prepare_encryption` then `set_ciphertext`                                            | Encrypt with the returned nonce and `Enc_structure` AAD.                                           |
-| Work with CWT claims       | `cwt::Claims`, `cwt::ClaimsMap`, `cwt::Validator`, then `message.to_cwt_vec()`        | `Claims::to_vec` is the untagged payload map; `Claims::extra` preserves custom keys.               |
-| Work with SD-CWT claims    | `sd-cwt` companion crate                                                              | Issue tag-58/62 pre-issuance claims, write `sd_claims`, and restore Holder/Verifier presentations. |
-| Sign with ML-DSA (PQC)     | `ml_dsa::MlDsaSigner` (`crypto-ml-dsa`) or `RingSigner::ml_dsa_from_seed` (`crypto-aws-lc-rs`) | RFC 9964 ML-DSA-44/65/87 with `AKP` (`kty = 7`); pure-Rust signer defaults to hedged with deterministic option. |
-| Sign/MAC a preimage hash   | `HashEnvelope` + `message.hash_envelope()`                                            | RFC 9995 protected `258`/`259`/`260` headers; forbids `content type (3)`.                          |
-| COSE-HPKE encryption       | `Encrypt0Message::hpke_*` / `Recipient::hpke_*` + `HpkeSealer`/`HpkeOpener`           | Pass `HpkeHeaderLabels` for `ek`/`psk_id` until IANA finalizes draft-ietf-cose-hpke numbers.       |
-| Work with COSE keys        | `Key`, `KeySet`, `Key::thumbprint_input` / `thumbprint_with` / `thumbprint_sha256`    | `KeySet::lookup(kid)` returns all matches; thumbprints follow RFC 9679 and RFC 9964 §6.            |
+| Task | Entry point | What the caller supplies |
+| --- | --- | --- |
+| Sign or MAC an embedded payload | `Sign1Message::sign_and_encode` or `Mac0Message::compute_and_encode` | A signer or MAC provider. Both message types offer `verify_and_decode`. |
+| Sign or MAC a detached payload | `sign_detached_and_encode` or `compute_detached_and_encode` | Transport the payload separately and pass it to `verify_detached_and_decode`. |
+| Use multiple signers or MAC recipients | `SignMessage` or `MacMessage` | One `Signature` per signer or a list of `Recipient` entries for the MAC. |
+| Encrypt with a symmetric key | `Encrypt0Message` or `EncryptMessage` | An `Encryptor` and a full IV, or a Partial IV and base IV. `EncryptMessage` also takes recipients. |
+| Encrypt with HPKE | `Encrypt0Message::hpke_encrypt_and_encode` or `Recipient::hpke_encrypt_cek` | A provider implementing `HpkeSealer`/`HpkeOpener` and the agreed `ek`/`psk_id` labels. |
+| Use an HSM or async service | The matching `prepare_*` and `set_*` methods | Run the remote operation on the prepared bytes and attach the result to the same message. |
+| Sign or MAC a preimage digest | `HashEnvelope::apply_to_protected` and `message.hash_envelope()` | Compute the digest and compare it with the authenticated payload during preimage verification. |
+| Work with COSE keys | `Key`, `KeySet`, `Key::thumbprint_with` | Choose a hash function, or use `thumbprint_sha256` with ring or AWS-LC. `KeySet::lookup(kid)` returns all matches. |
+| Issue or consume a CWT | `cwt::Claims`, `cwt::Validator`, `message.to_cwt_vec()` | Encode the untagged claims map as the payload. The CWT tag wraps the tagged COSE message. |
+| Verify and restore disclosed claims | `sd_cwt::verify_validate_and_restore_sd_cwt` | Supply the issuer verifier, restoration mode and validation options. The application handles trust, time policy and holder binding. |
+
+## Design notes
+
+- **Authenticated headers.** Decoding preserves the original protected-header
+  bytes for verification and decryption, including nonpreferred CBOR encodings.
+  Newly built protected headers and keys use deterministic CBOR. Message APIs
+  recheck mutable headers, including bucket collisions and critical parameters.
+- **Keys and extensions.** Headers, keys and claims use integer or text labels.
+  `Header` and `Key` expose their underlying `CoseMap` for custom parameters.
+  A COSE key requires `kty`. Built-in providers enforce `key_ops`.
+  `KeySet::from_slice` skips malformed
+  members, and `from_slice_strict` rejects the whole set on an invalid member.
+- **Encryption.** `Some(Vec::new())` represents empty plaintext. Symmetric
+  encryption takes a caller-supplied nonce. HPKE derives its nonce internally.
+  Use the explicit detached-ciphertext APIs when transporting ciphertext out of band.
+  `Recipient` also models direct, key-wrap, key-transport and key-agreement
+  structures. Applications supply the corresponding key-management operations.
+- **Protocol decoding.** Decoders check wire types and duplicate map keys.
+  `Sign1Message::from_slice_with_limits` accepts CBOR depth, item-count and
+  definite-length settings. CWT decoding requires the outer CWT tag to wrap a
+  tagged COSE message. `Claims::from_slice_legacy_tagged` reads the legacy
+  tagged claims map.
+- **Additional structures.** `KdfContext`, `PartyInfo` and `SuppPubInfo` model
+  the RFC 9053 key-derivation context. `Header` supports legacy RFC 8152 full
+  countersignatures.
 
 ## Runnable examples
 
-These examples are intended as copy/paste starting points for humans and AI
-agents:
+Run these from a repository checkout.
 
 ```sh
 cargo run --example custom_crypto_traits
@@ -141,118 +122,38 @@ cargo run --example encrypt0_ring --features crypto-ring
 cargo run -p sd-cwt --example basic
 ```
 
-For a compact decision checklist — including a [`crypto-ring` algorithm
-recipe table][agent-recipes] mapping each algorithm to its required COSE key
-parameters — see the [Agent guide for cose2][agent-guide]. Agents modifying this
-crate's source should start from [AGENTS.md](AGENTS.md).
-
-Applications upgrading from 0.4 should read [Migrating from cose2 0.4 to
-0.5](docs/migration-0.5.md), especially the corrected CWT wrapper and typed
-claim changes.
-
-For selective-disclosure credentials, start with the
-[`sd-cwt` README](sd-cwt/README.md) and its runnable `basic` example. The
-example shows pre-issuance redaction requests, issuer signing with
-`Sign1Message`, Holder validation, and Verifier presentation with a disclosure
-subset.
-
-## Design notes
-
-- Header, key and claim maps share one ordered type, [`CoseMap`], keyed by
-  [`Label`] (`int` / `tstr`). Values are [`cbor2::Value`].
-- [`Header`] is a `CoseMap` newtype with typed accessors for common COSE
-  parameters (`alg`, `crit`, `kid`, `iv`, `Partial IV`) while still
-  dereferencing to the underlying map for custom labels. Message and recipient
-  decoding rejects malformed `crit` values and protected/unprotected bucket
-  label collisions. Verification and decryption reject unknown critical
-  headers unless the provider declares that it processes them.
-- [`Key`] requires `kty`; built-in providers enforce `key_ops`. [`KeySet`]
-  processes each entry independently as required by RFC 9052;
-  `from_slice_strict` is available when one malformed entry should reject the
-  entire set. `lookup` returns all matching `kid` values.
-- `alg` values in crypto traits are `Option<Label>`, so both registered
-  integer algorithms and private text-string algorithms are representable.
-- The default build has no crypto dependency. The `crypto-ring` and
-  `crypto-aws-lc-rs` features offer ready-to-use providers for the algorithms
-  listed above, while unsupported algorithms return an explicit error instead of
-  falling back to a mismatched primitive.
-- The protected header is captured as raw bytes on decode and reused verbatim
-  in the `Sig_structure`/`MAC_structure`/`Enc_structure`, so signatures made
-  with non-canonical encodings still verify. Mutating the public protected
-  header after those bytes are prepared invalidates the message state;
-  `Sign1Message::validate_headers` rechecks it explicitly.
-- Decoders enforce protocol wire types, reject duplicate map keys recursively,
-  accept semantically equivalent CBOR tag encodings, and require a CWT tag to
-  wrap a tagged COSE message. The old `61(claims-map)` form can be read only
-  through `Claims::from_slice_legacy_tagged`.
-  `Sign1Message::from_slice_with_limits` applies caller-selected depth, item
-  and definite-length limits to the whole input.
-- Detached payloads are explicit: use `sign_detached*`,
-  `compute_detached*`, `verify_detached*`, or `verify_detached_and_decode`.
-- Detached ciphertext is explicit: use `encrypt_detached*` and
-  `decrypt_detached*` for COSE_Encrypt/COSE_Encrypt0 messages whose ciphertext
-  field is encoded as `nil`.
-- `Recipient` validates RFC 9052 recipient-layer structure for registered
-  direct, key-wrap, key-transport and key-agreement algorithms. Actual key
-  wrapping/agreement cryptography remains delegated to application code.
-- Encryption requires an explicit plaintext payload; use `Some(Vec::new())`
-  for an empty plaintext.
-- Newly built protected headers and keys serialize with canonical
-  (deterministic) CBOR (RFC 8949 §4.2.1).
-- Encryption uses an `IV` from either header bucket, or derives the nonce by
-  XORing the left-padded `Partial IV` with [`Encryptor::base_iv`]. The caller
-  supplies the IV. The optional ECDSA and RSA signing providers use backend RNGs.
+The [API guide][agent-guide] includes provider recipes and two-step examples.
+For the CWT wrapper and typed-claims changes introduced in 0.5, see the
+[0.4 to 0.5 migration guide](docs/migration-0.5.md).
 
 ## Testing
 
-`cargo test` runs the unit, integration and doc tests, including a byte-exact
-reproduction of the [RFC 9052 Appendix C.4.1][c41] `COSE_Encrypt0` vector.
-CI runs formatting, clippy, tests, rustdoc, MSRV, backend-specific builds,
-coverage and fuzz-target compilation. The coverage job enforces the threshold
-recorded in `.github/workflows/ci.yml`; it does not claim unreachable paths are
-covered.
+Run the workspace tests, including the RFC vectors, with both commands.
 
-Lightweight performance probes are available with:
+```sh
+cargo test --workspace --all-targets --all-features
+cargo test --workspace --doc --all-features
+```
+
+For the backend-specific checks, MSRV and coverage commands, see the
+[repository guide](AGENTS.md). To measure encoding and SD-CWT restoration,
+run the corresponding probe.
 
 ```sh
 cargo run --release --example benchmark_encoding
 cargo run --release -p sd-cwt --example benchmark_restore
 ```
 
+Related implementations are available in [TypeScript](https://github.com/ldclabs/cose-ts)
+and [Go](https://github.com/ldclabs/cose).
+
 ## License
 
-Licensed under the MIT License.
+Licensed under the [MIT License](LICENSE).
 
 [cose]: https://datatracker.ietf.org/doc/html/rfc9052
 [cwt]: https://datatracker.ietf.org/doc/html/rfc8392
 [cbor2]: https://crates.io/crates/cbor2
-[`ring`]: https://crates.io/crates/ring
-[`cbor2::Value`]: https://docs.rs/cbor2/latest/cbor2/enum.Value.html
-[`aws-lc-rs`]: https://crates.io/crates/aws-lc-rs
-[c41]: https://datatracker.ietf.org/doc/html/rfc9052#appendix-C.4
-[`Signer`]: https://docs.rs/cose2/latest/cose2/trait.Signer.html
-[`Verifier`]: https://docs.rs/cose2/latest/cose2/trait.Verifier.html
-[`Macer`]: https://docs.rs/cose2/latest/cose2/trait.Macer.html
-[`Encryptor`]: https://docs.rs/cose2/latest/cose2/trait.Encryptor.html
-[`Encryptor::base_iv`]: https://docs.rs/cose2/latest/cose2/trait.Encryptor.html#method.base_iv
-[`iana`]: https://docs.rs/cose2/latest/cose2/iana/index.html
-[`Header`]: https://docs.rs/cose2/latest/cose2/struct.Header.html
-[`Key`]: https://docs.rs/cose2/latest/cose2/struct.Key.html
-[`KeySet`]: https://docs.rs/cose2/latest/cose2/struct.KeySet.html
-[`CoseMap`]: https://docs.rs/cose2/latest/cose2/struct.CoseMap.html
-[`Label`]: https://docs.rs/cose2/latest/cose2/enum.Label.html
-[`cwt::Claims`]: https://docs.rs/cose2/latest/cose2/cwt/struct.Claims.html
-[`cwt::ClaimsMap`]: https://docs.rs/cose2/latest/cose2/cwt/type.ClaimsMap.html
-[`cwt::Validator`]: https://docs.rs/cose2/latest/cose2/cwt/struct.Validator.html
-[`crypto`]: https://docs.rs/cose2/latest/cose2/crypto/index.html
-[`ml_dsa`]: https://docs.rs/cose2/latest/cose2/ml_dsa/index.html
-[`HpkeSealer`]: https://docs.rs/cose2/latest/cose2/trait.HpkeSealer.html
-[`HpkeOpener`]: https://docs.rs/cose2/latest/cose2/trait.HpkeOpener.html
-[`HpkeHeaderLabels`]: https://docs.rs/cose2/latest/cose2/struct.HpkeHeaderLabels.html
-[`HpkeRecipientStructure`]: https://docs.rs/cose2/latest/cose2/struct.HpkeRecipientStructure.html
-[`ed25519`]: https://docs.rs/cose2/latest/cose2/ed25519/index.html
-[`ed25519-dalek`]: https://crates.io/crates/ed25519-dalek
-[`aes_gcm`]: https://docs.rs/cose2/latest/cose2/aes_gcm/index.html
-[`aes-gcm`]: https://crates.io/crates/aes-gcm
 [agent-guide]: docs/agent-guide.md
 [agent-recipes]: docs/agent-guide.md#crypto-ring-algorithm-recipes
+[pqc]: docs/post-quantum.md

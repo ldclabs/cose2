@@ -645,7 +645,7 @@ impl RingSigner {
     #[cfg(feature = "crypto-aws-lc-rs")]
     fn ml_dsa_from_cose_key(key: &Key, alg: i64) -> Result<Self, Error> {
         key.require_integer_kty(iana::KeyTypeAKP)?;
-        let expected_pub = key.required_bytes(iana::AKPKeyParameterPub, "pub")?;
+        let expected_pub = key.validate_akp_parameters(&alg.into())?;
         let seed = key.required_bytes(iana::AKPKeyParameterPriv, "priv")?;
         let signer = Self::ml_dsa_from_seed(alg, seed, key.kid_owned()?)?;
         let derived_pub = signer
@@ -784,7 +784,7 @@ impl RingVerifier {
                 key.require_integer_kty(iana::KeyTypeAKP)?;
                 Self::ml_dsa(
                     alg,
-                    key.required_bytes(iana::AKPKeyParameterPub, "pub")?,
+                    key.validate_akp_parameters(&alg.into())?,
                     key.kid_owned()?,
                 )
             }

@@ -154,7 +154,9 @@ device queue, or separate service, use the two-step message APIs instead:
   `prepare_hpke_cek_encryption` / `set_hpke_encrypted_cek` /
   `prepare_hpke_cek_decryption` on `Recipient`. COSE-HPKE forbids `IV` and
   `Partial IV` headers and binds `next_layer_alg` via deterministic
-  `HpkeRecipientStructure`.
+  `HpkeRecipientStructure`. A recipient can omit `alg` when both parties
+  configure the suite out of band. Supply the same header labels and recipient
+  `kid` throughout an outstanding operation, and a non-empty `psk_id` for PSK mode.
 
 Keep each outstanding request with its own message. Attaching an external
 result checks the prepared payload and protected headers. Multi-signature

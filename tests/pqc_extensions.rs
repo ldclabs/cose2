@@ -25,7 +25,7 @@ fn hx(s: &str) -> Vec<u8> {
 
 #[test]
 fn akp_key_constructors_validation_and_debug_redaction() {
-    let pub_bytes = vec![0x11; 64];
+    let pub_bytes = vec![0x11; 1952];
     let priv_bytes = vec![0x22; 32];
 
     let public = Key::akp_public(iana::AlgorithmML_DSA_65, pub_bytes.clone(), Some(b"akp-1"));
@@ -41,7 +41,7 @@ fn akp_key_constructors_validation_and_debug_redaction() {
     assert_eq!(Key::from_slice(&encoded_pub).unwrap(), public);
 
     let private = Key::akp_private(
-        iana::AlgorithmML_DSA_44,
+        iana::AlgorithmML_DSA_65,
         pub_bytes.clone(),
         priv_bytes.clone(),
         None,
@@ -76,7 +76,12 @@ fn akp_key_constructors_validation_and_debug_redaction() {
     assert!(empty_pub.validate().is_err());
 
     // Empty priv is rejected.
-    let empty_priv = Key::akp_private(iana::AlgorithmML_DSA_65, vec![1u8; 32], Vec::new(), None);
+    let empty_priv = Key::akp_private(
+        iana::AlgorithmML_DSA_65,
+        pub_bytes.clone(),
+        Vec::new(),
+        None,
+    );
     assert!(empty_priv.validate().is_err());
 
     // Wrong CBOR types for pub/priv are rejected.
@@ -87,9 +92,42 @@ fn akp_key_constructors_validation_and_debug_redaction() {
     bad_pub_type.insert(iana::AKPKeyParameterPub, "not-bytes");
     assert!(bad_pub_type.validate().is_err());
 
-    let mut bad_priv_type = Key::akp_public(iana::AlgorithmML_DSA_65, vec![1u8; 32], None);
+    let mut bad_priv_type = Key::akp_public(iana::AlgorithmML_DSA_65, pub_bytes, None);
     bad_priv_type.insert(iana::AKPKeyParameterPriv, 42i64);
     assert!(bad_priv_type.validate().is_err());
+}
+
+#[test]
+fn akp_accessors_respect_the_key_type_and_ml_dsa_wire_lengths() {
+    let mut symmetric = Key::new();
+    symmetric.set_kty(iana::KeyTypeSymmetric);
+    symmetric.insert(iana::SymmetricKeyParameterK, vec![0x42; 32]);
+    assert!(symmetric.akp_pub().is_err());
+    let mut okp = Key::new();
+    okp.set_kty(iana::KeyTypeOKP);
+    okp.insert(iana::OKPKeyParameterX, vec![0x11; 32]);
+    assert!(okp.akp_priv().is_err());
+
+    for (alg, public_len) in [
+        (iana::AlgorithmML_DSA_44, 1312),
+        (iana::AlgorithmML_DSA_65, 1952),
+        (iana::AlgorithmML_DSA_87, 2592),
+    ] {
+        let short_public = Key::akp_public(alg, vec![0; public_len - 1], None);
+        assert!(short_public.to_vec().is_err());
+        let bad_seed = Key::akp_private(alg, vec![0; public_len], vec![0; 31], None);
+        let wire = bad_seed.0.to_vec().unwrap();
+        assert!(Key::from_slice(&wire).is_err());
+        #[cfg(feature = "crypto-ml-dsa")]
+        assert!(cose2::ml_dsa::MlDsaVerifier::from_cose_key(&bad_seed).is_err());
+        #[cfg(feature = "crypto-aws-lc-rs")]
+        assert!(cose2::crypto::RingVerifier::from_cose_key(&bad_seed).is_err());
+    }
+    let other_alg = Key::akp_private("test-kem", vec![1; 16], vec![2; 64], None);
+    assert_eq!(
+        Key::from_slice(&other_alg.to_vec().unwrap()).unwrap(),
+        other_alg
+    );
 }
 
 #[test]
@@ -285,7 +323,7 @@ fn thumbprint_input_supports_all_rfc9679_and_rfc9964_key_types_and_rejects_inval
     // AKP (kty = 7): {1: 7, 3: alg, -1: pub} (RFC 9964 §6)
     let akp = Key::akp_private(
         iana::AlgorithmML_DSA_65,
-        vec![0x77; 16],
+        vec![0x77; 1952],
         vec![0x88; 32],
         Some(b"k"),
     );
@@ -298,7 +336,7 @@ fn thumbprint_input_supports_all_rfc9679_and_rfc9964_key_types_and_rejects_inval
     );
     assert_eq!(
         akp_map.get_bytes(iana::AKPKeyParameterPub).unwrap(),
-        Some(&[0x77; 16][..])
+        Some(&[0x77; 1952][..])
     );
 
     // Negative cases:
@@ -521,6 +559,39 @@ fn rfc9995_hash_envelope_enforces_placement_and_content_type_restrictions() {
     assert!(msg.hash_envelope().is_err());
 }
 
+#[test]
+fn hash_envelope_replaces_old_hints_and_rejects_non_hash_algorithms() {
+    let mut header = Header::new();
+    header.set_kid(b"issuer".to_vec());
+    let mut previous = HashEnvelope::new(iana::AlgorithmSHA_256)
+        .with_preimage_content_type("text/plain")
+        .with_payload_location("old-document");
+    previous.apply_to_protected(&mut header).unwrap();
+    let replacement = HashEnvelope::new(iana::AlgorithmSHA_384);
+    replacement.apply_to_protected(&mut header).unwrap();
+    assert_eq!(
+        HashEnvelope::from_headers(&header, &Header::new()).unwrap(),
+        replacement
+    );
+    assert_eq!(header.kid().unwrap(), Some(&b"issuer"[..]));
+
+    let mut critical_location = header.clone();
+    previous.apply_to_protected(&mut critical_location).unwrap();
+    critical_location.set_crit([iana::HeaderParameterPayloadLocation]);
+    let before = critical_location.clone();
+    assert!(replacement
+        .apply_to_protected(&mut critical_location)
+        .is_err());
+    assert_eq!(critical_location, before);
+
+    previous.hash_alg = iana::AlgorithmA128GCM;
+    let before = header.clone();
+    assert!(previous.apply_to_protected(&mut header).is_err());
+    assert_eq!(header, before);
+    header.set_payload_hash_alg(iana::AlgorithmML_DSA_65);
+    assert!(HashEnvelope::from_headers(&header, &Header::new()).is_err());
+}
+
 // ============================================================================
 // COSE-HPKE Protocol Abstraction Layer (draft-ietf-cose-hpke-27)
 // ============================================================================
@@ -532,7 +603,7 @@ const DRAFT_HPKE_0_KE: i64 = 46;
 
 struct ToyHpke {
     labels: HpkeHeaderLabels,
-    alg: i64,
+    alg: Option<i64>,
     kid: Option<Vec<u8>>,
     psk_id: Option<Vec<u8>>,
     secret: Vec<u8>,
@@ -543,7 +614,7 @@ impl ToyHpke {
     fn new(alg: i64, kid: Option<&[u8]>, psk_id: Option<&[u8]>) -> Self {
         Self {
             labels: HpkeHeaderLabels::new(DRAFT_HPKE_EK, DRAFT_HPKE_PSK_ID),
-            alg,
+            alg: Some(alg),
             kid: kid.map(ToOwned::to_owned),
             psk_id: psk_id.map(ToOwned::to_owned),
             secret: b"toy-hpke-key-material".to_vec(),
@@ -599,7 +670,7 @@ impl HpkeSealer for ToyHpke {
         self.labels.clone()
     }
     fn alg(&self) -> Option<Label> {
-        Some(self.alg.into())
+        self.alg.map(Label::Int)
     }
     fn kid(&self) -> Option<&[u8]> {
         self.kid.as_deref()
@@ -628,7 +699,7 @@ impl HpkeOpener for ToyHpke {
         self.labels.clone()
     }
     fn alg(&self) -> Option<Label> {
-        Some(self.alg.into())
+        self.alg.map(Label::Int)
     }
     fn kid(&self) -> Option<&[u8]> {
         self.kid.as_deref()
@@ -723,6 +794,7 @@ fn hpke_header_labels_validation() {
         iana::HeaderParameterKid,
         iana::HeaderParameterIV,
         iana::HeaderParameterPartialIV,
+        iana::HeaderParameterCounterSignature,
     ] {
         assert!(HpkeHeaderLabels::new(reserved, -5).validate().is_err());
         assert!(HpkeHeaderLabels::new(-4, reserved).validate().is_err());
@@ -1239,6 +1311,127 @@ fn hpke_negative_header_placement_state_and_critical_header_checks() {
     assert!(missing_ek
         .hpke_decrypt_cek(&hpke_ke, iana::AlgorithmA128GCM, None, None)
         .is_err());
+}
+
+#[test]
+fn hpke_checks_the_configured_kid_and_requires_a_nonempty_psk_id() {
+    let bob = ToyHpke::new(DRAFT_HPKE_0, Some(b"bob"), None);
+    let alice = ToyHpke::new(DRAFT_HPKE_0, Some(b"alice"), None);
+    let mut msg = Encrypt0Message::new(Some(b"message".to_vec()));
+    msg.unprotected.set_kid(b"alice".to_vec());
+    assert!(msg.hpke_encrypt(&bob, None, None).is_err());
+    msg.unprotected.remove(iana::HeaderParameterKid);
+    let wire = msg.hpke_encrypt_and_encode(&bob, None, None).unwrap();
+    assert!(Encrypt0Message::hpke_decrypt_and_decode(&alice, &wire, None, None).is_err());
+    let (wire, ct) = msg
+        .hpke_encrypt_detached_and_encode(&bob, None, None)
+        .unwrap();
+    assert!(
+        Encrypt0Message::hpke_decrypt_detached_and_decode(&alice, &wire, &ct, None, None).is_err()
+    );
+
+    let bob_ke = ToyHpke::new(DRAFT_HPKE_0_KE, Some(b"bob"), None);
+    let alice_ke = ToyHpke::new(DRAFT_HPKE_0_KE, Some(b"alice"), None);
+    let mut recipient = Recipient::new();
+    recipient
+        .hpke_encrypt_cek(&bob_ke, iana::AlgorithmA128GCM, &[1; 16], None, None)
+        .unwrap();
+    assert!(recipient
+        .hpke_decrypt_cek(&alice_ke, iana::AlgorithmA128GCM, None, None)
+        .is_err());
+    assert!(recipient
+        .hpke_encrypt_cek(&alice_ke, iana::AlgorithmA128GCM, &[1; 16], None, None)
+        .is_err());
+
+    let empty_psk = ToyHpke::new(DRAFT_HPKE_0, None, Some(b""));
+    let mut psk_msg = Encrypt0Message::new(Some(vec![]));
+    assert!(psk_msg.hpke_encrypt(&empty_psk, None, None).is_err());
+    let mut protected = Header::new();
+    protected.insert(DRAFT_HPKE_PSK_ID, Vec::<u8>::new());
+    let mut unprotected = Header::new();
+    unprotected.insert(DRAFT_HPKE_EK, vec![1]);
+    let wire = cbor2::to_vec(&(
+        serde_bytes::ByteBuf::from(protected.to_vec().unwrap()),
+        unprotected,
+        serde_bytes::Bytes::new(&[1]),
+    ))
+    .unwrap();
+    let received = Encrypt0Message::from_slice(&wire).unwrap();
+    assert!(received
+        .prepare_hpke_decryption(&empty_psk.labels, None, Some(b""), None, None)
+        .is_err());
+}
+
+#[test]
+fn hpke_key_encryption_round_trips_with_an_out_of_band_suite() {
+    let mut hpke = ToyHpke::new(DRAFT_HPKE_0_KE, None, None);
+    hpke.alg = None;
+    hpke.labels = HpkeHeaderLabels::new("application-ek", "application-psk");
+    let cek = vec![0x77; 16];
+    let content = ToyAeadEncryptor { key: cek.clone() };
+    let mut recipient = Recipient::new();
+    recipient
+        .hpke_encrypt_cek(&hpke, iana::AlgorithmA128GCM, &cek, None, None)
+        .unwrap();
+    assert_eq!(recipient.alg().unwrap(), None);
+    let mut message = EncryptMessage::new(Some(b"payload".to_vec()));
+    message.unprotected.set_iv(vec![1; 12]);
+    message.recipients.push(recipient);
+    let wire = message.encrypt_and_encode(&content, None).unwrap();
+    let decoded = EncryptMessage::from_slice(&wire).unwrap();
+    let mut received = decoded.recipients.into_iter().next().unwrap();
+    assert_eq!(
+        received
+            .hpke_decrypt_cek(&hpke, iana::AlgorithmA128GCM, None, None)
+            .unwrap(),
+        cek
+    );
+    received.unprotected.remove("application-ek");
+    received.unprotected.set_kid(b"id".to_vec());
+    assert!(received.validate().is_err());
+}
+
+#[test]
+fn pending_hpke_results_require_the_prepared_headers_and_setter() {
+    let labels = HpkeHeaderLabels::new(DRAFT_HPKE_EK, DRAFT_HPKE_PSK_ID);
+    let other = HpkeHeaderLabels::new("other-ek", DRAFT_HPKE_PSK_ID);
+    let mut msg = Encrypt0Message::new(Some(b"payload".to_vec()));
+    msg.prepare_hpke_encryption(
+        &labels,
+        Some(DRAFT_HPKE_0.into()),
+        Some(b"bob"),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(msg.set_ciphertext([1], false).is_err());
+    assert!(msg.set_hpke_ciphertext(&other, [2], [3], false).is_err());
+    assert!(msg.set_hpke_ciphertext(&labels, [2], [], false).is_err());
+    assert!(!msg.unprotected.contains_key(DRAFT_HPKE_EK));
+    msg.unprotected.set_kid(b"alice".to_vec());
+    assert!(msg.set_hpke_ciphertext(&labels, [2], [3], false).is_err());
+    msg.unprotected.set_kid(b"bob".to_vec());
+    msg.set_hpke_ciphertext(&labels, [2], [3], false).unwrap();
+    assert!(msg.to_vec().is_ok());
+
+    let mut recipient = Recipient::new();
+    recipient
+        .prepare_hpke_cek_encryption(
+            &labels,
+            Some(DRAFT_HPKE_0_KE.into()),
+            None,
+            None,
+            iana::AlgorithmA128GCM,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(recipient.to_vec().is_err());
+    assert!(recipient.set_hpke_encrypted_cek(&other, [2], [3]).is_err());
+    assert!(recipient.to_vec().is_err());
+    recipient.set_hpke_encrypted_cek(&labels, [2], [3]).unwrap();
+    assert!(recipient.to_vec().is_ok());
 }
 
 // ============================================================================

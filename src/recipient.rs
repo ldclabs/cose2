@@ -11,7 +11,7 @@ use serde::{
 use crate::{
     header::{decode_protected, encode_protected, validate_header_buckets},
     hpke, iana, Error, Header, HpkeContext, HpkeDecryptContext, HpkeHeaderLabels, HpkeOpener,
-    HpkeRecipientStructure, HpkeSealer, Label,
+    HpkeRecipientStructure, HpkeSealed, HpkeSealer, Label,
 };
 
 /// The recipient algorithm class implied by a registered COSE algorithm.
@@ -50,6 +50,7 @@ pub struct Recipient {
     /// Nested recipients (the second layer of recipient information).
     pub recipients: Vec<Recipient>,
     protected_raw: Option<Vec<u8>>,
+    pending_hpke: Option<hpke::PreparedHpkeHeaders>,
 }
 
 impl PartialEq for Recipient {
@@ -151,6 +152,7 @@ impl Recipient {
             .hpke_recipient_structure(next_layer_alg, extra_info)?
             .to_vec()?;
         self.ciphertext = None;
+        self.pending_hpke = Some(hpke::PreparedHpkeHeaders::new(labels, &self.unprotected)?);
         Ok(HpkeContext {
             aad: external_aad.unwrap_or(&[]).to_vec(),
             info,
@@ -166,22 +168,33 @@ impl Recipient {
         enc: impl Into<Vec<u8>>,
         ciphertext: impl Into<Vec<u8>>,
     ) -> Result<(), Error> {
+        if let Some(headers) = &self.pending_hpke {
+            headers.check(labels, &self.unprotected)?;
+        }
         if !self.recipients.is_empty() {
             return Err(Error::Custom(
                 "COSE-HPKE recipient must not contain nested recipients".into(),
             ));
         }
-        let ciphertext = ciphertext.into();
-        if ciphertext.is_empty() {
-            return Err(Error::Custom(
-                "COSE-HPKE recipient requires non-empty encrypted CEK ciphertext".into(),
-            ));
-        }
         if let Some(raw) = &self.protected_raw {
             crate::header::validate_protected_state(&self.protected, raw)?;
         }
-        hpke::set_hpke_ek(&self.protected, &mut self.unprotected, labels, enc.into())?;
-        self.ciphertext = Some(ciphertext);
+        hpke::validate_hpke_header_placement(&self.protected, &self.unprotected, labels)?;
+        validate_header_buckets(&self.protected, &self.unprotected)?;
+        let sealed = HpkeSealed {
+            enc: enc.into(),
+            ciphertext: ciphertext.into(),
+        };
+        self.store_hpke_cek(labels, sealed)
+    }
+
+    fn store_hpke_cek(
+        &mut self,
+        labels: &HpkeHeaderLabels,
+        sealed: HpkeSealed,
+    ) -> Result<(), Error> {
+        self.ciphertext = Some(sealed.attach(&mut self.unprotected, labels)?);
+        self.pending_hpke = None;
         Ok(())
     }
 
@@ -198,19 +211,10 @@ impl Recipient {
         external_aad: Option<&[u8]>,
         understood_critical_headers: &[Label],
     ) -> Result<HpkeDecryptContext, Error> {
-        if !self.recipients.is_empty() {
-            return Err(Error::Custom(
-                "COSE-HPKE recipient must not contain nested recipients".into(),
-            ));
-        }
+        self.validate_hpke_key_encryption()?;
         validate_header_buckets(&self.protected, &self.unprotected)?;
         if let Some(raw) = &self.protected_raw {
             crate::header::validate_protected_state(&self.protected, raw)?;
-        }
-        if self.ciphertext.as_ref().is_none_or(Vec::is_empty) {
-            return Err(Error::Custom(
-                "COSE-HPKE recipient requires non-empty encrypted CEK ciphertext".into(),
-            ));
         }
         let (enc, resolved_psk_id) = hpke::extract_hpke_decryption_headers(
             &self.protected,
@@ -257,7 +261,7 @@ impl Recipient {
             external_aad,
         )?;
         let sealed = sealer.seal(&context.info, &context.aad, cek)?;
-        self.set_hpke_encrypted_cek(&labels, sealed.enc, sealed.ciphertext)
+        self.store_hpke_cek(&labels, sealed)
     }
 
     /// Decrypts the content-encryption key (`cek`) carried by this COSE-HPKE
@@ -269,6 +273,7 @@ impl Recipient {
         extra_info: Option<&[u8]>,
         external_aad: Option<&[u8]>,
     ) -> Result<Vec<u8>, Error> {
+        hpke::checked_kid(&self.protected, &self.unprotected, opener.kid())?;
         let labels = opener.header_labels();
         let context = self.prepare_hpke_cek_decryption(
             &labels,
@@ -353,7 +358,9 @@ impl Recipient {
         Ok(())
     }
 
-    /// Validates RFC 9052 recipient-layer structural requirements.
+    /// Validates recipient-layer structural requirements. An HPKE recipient
+    /// can omit `alg` if its suite is agreed out of band. Opening the CEK
+    /// validates the encapsulated key under the caller's exact header label.
     pub fn validate(&self) -> Result<(), Error> {
         self.validate_at_depth(0)
     }
@@ -370,13 +377,27 @@ impl Recipient {
     }
 
     fn validate_local(&self) -> Result<(), Error> {
+        if self.pending_hpke.is_some() {
+            return Err(Error::invalid_state(
+                "COSE-HPKE recipient is awaiting the encrypted CEK",
+            ));
+        }
         validate_header_buckets(&self.protected, &self.unprotected)?;
         if let Some(raw) = &self.protected_raw {
             crate::header::validate_protected_state(&self.protected, raw)?;
         }
-        let alg = self
-            .alg()?
-            .ok_or_else(|| Error::Custom("COSE_recipient is missing alg".into()))?;
+        let Some(alg) = self.alg()? else {
+            // Draft-27 §3.3.2 allows an out-of-band HPKE suite. At this layer
+            // the ek label is unknown. The HPKE opener checks its exact label.
+            if self.unprotected.iter().any(|(label, value)| {
+                hpke::can_be_hpke_label(label)
+                    && matches!(value, crate::Value::Bytes(bytes) if !bytes.is_empty())
+            }) {
+                hpke::validate_hpke_common_headers(&self.protected, &self.unprotected)?;
+                return self.validate_hpke_key_encryption();
+            }
+            return Err(Error::custom("COSE_recipient is missing alg"));
+        };
 
         match classify_recipient_algorithm(&alg) {
             Some(RecipientAlgorithmClass::Direct) => {
@@ -495,26 +516,27 @@ impl Recipient {
                 )?;
             }
             Some(RecipientAlgorithmClass::HpkeKeyEncryption) => {
-                if self.unprotected.alg()?.is_some() {
-                    return Err(Error::Custom(
-                        "COSE-HPKE recipient requires alg in protected headers".into(),
-                    ));
-                }
-                if self.ciphertext.as_ref().is_none_or(Vec::is_empty) {
-                    return Err(Error::Custom(
-                        "COSE-HPKE recipient requires encrypted key ciphertext".into(),
-                    ));
-                }
-                if !self.recipients.is_empty() {
-                    return Err(Error::Custom(
-                        "COSE-HPKE recipient must not contain nested recipients".into(),
-                    ));
-                }
+                hpke::validate_hpke_common_headers(&self.protected, &self.unprotected)?;
+                self.validate_hpke_key_encryption()?;
             }
             None => {}
         }
 
         validate_recipient_layer_rules(&self.recipients)
+    }
+
+    fn validate_hpke_key_encryption(&self) -> Result<(), Error> {
+        if self.ciphertext.as_ref().is_none_or(Vec::is_empty) {
+            return Err(Error::custom(
+                "COSE-HPKE recipient requires non-empty encrypted CEK ciphertext",
+            ));
+        }
+        if !self.recipients.is_empty() {
+            return Err(Error::custom(
+                "COSE-HPKE recipient must not contain nested recipients",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -743,6 +765,7 @@ impl<'de> Deserialize<'de> for Recipient {
                     ciphertext: ciphertext.0,
                     recipients: recipients.unwrap_or_default(),
                     protected_raw: Some(protected_raw.0),
+                    pending_hpke: None,
                 };
                 recipient.validate_local().map_err(A::Error::custom)?;
                 Ok(recipient)

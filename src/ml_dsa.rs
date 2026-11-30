@@ -100,7 +100,7 @@ impl MlDsaSigner {
         key.require_any_operation(&[iana::KeyOperationSign], "signing")?;
         let alg = key.required_integer_alg("ML-DSA backend")?;
         key.require_integer_kty(iana::KeyTypeAKP)?;
-        let expected_pub = key.required_bytes(iana::AKPKeyParameterPub, "pub")?;
+        let expected_pub = key.validate_akp_parameters(&alg.into())?;
         let seed = key.required_bytes(iana::AKPKeyParameterPriv, "priv")?;
         let signer = Self::from_seed(alg, seed, key.kid_owned()?)?;
         if expected_pub != signer.public_key() {
@@ -256,7 +256,7 @@ impl MlDsaVerifier {
         key.require_integer_kty(iana::KeyTypeAKP)?;
         Self::from_public_key(
             alg,
-            key.required_bytes(iana::AKPKeyParameterPub, "pub")?,
+            key.validate_akp_parameters(&alg.into())?,
             key.kid_owned()?,
         )
     }
