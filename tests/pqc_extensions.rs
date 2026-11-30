@@ -780,13 +780,20 @@ fn hpke_header_labels_validation() {
     assert!(HpkeHeaderLabels::new(DRAFT_HPKE_EK, DRAFT_HPKE_PSK_ID)
         .validate()
         .is_ok());
+    assert!(HpkeHeaderLabels::new(-65537, -65538).validate().is_ok());
+    assert!(HpkeHeaderLabels::new(8, 18).validate().is_ok());
     assert!(HpkeHeaderLabels::new("ek", "psk_id").validate().is_ok());
 
     // Duplicate ek/psk_id rejected.
     assert!(HpkeHeaderLabels::new(-4, -4).validate().is_err());
 
-    // Collisions with core RFC 9052 headers rejected.
+    // Collisions with reserved or registered non-HPKE COSE header parameters rejected.
     for reserved in [
+        iana::HeaderAlgorithmParameterC5uSender,
+        iana::HeaderAlgorithmParameterPartyUNonce,
+        iana::HeaderAlgorithmParameterSalt,
+        iana::HeaderAlgorithmParameterStaticKeyId,
+        iana::HeaderAlgorithmParameterEphemeralKey,
         iana::HeaderParameterReserved,
         iana::HeaderParameterAlg,
         iana::HeaderParameterCrit,
@@ -795,6 +802,15 @@ fn hpke_header_labels_validation() {
         iana::HeaderParameterIV,
         iana::HeaderParameterPartialIV,
         iana::HeaderParameterCounterSignature,
+        iana::HeaderParameterCounterSignature0,
+        iana::HeaderParameterKidContext,
+        iana::HeaderParameterTyp,
+        iana::HeaderParameterC5c,
+        iana::HeaderParameterX5Chain,
+        iana::HeaderParameterCuphNonce,
+        iana::HeaderParameterPayloadHashAlg,
+        iana::HeaderParameter3161Ttc,
+        iana::HeaderParameterReceipts,
     ] {
         assert!(HpkeHeaderLabels::new(reserved, -5).validate().is_err());
         assert!(HpkeHeaderLabels::new(-4, reserved).validate().is_err());
@@ -1432,6 +1448,296 @@ fn pending_hpke_results_require_the_prepared_headers_and_setter() {
     assert!(recipient.to_vec().is_err());
     recipient.set_hpke_encrypted_cek(&labels, [2], [3]).unwrap();
     assert!(recipient.to_vec().is_ok());
+}
+
+#[test]
+fn recipient_missing_alg_rejects_registered_non_hpke_headers() {
+    for registered_bstr_label in [
+        iana::HeaderAlgorithmParameterSalt,
+        iana::HeaderAlgorithmParameterStaticKeyId,
+        iana::HeaderAlgorithmParameterPartyUNonce,
+        iana::HeaderParameterCounterSignature0,
+        iana::HeaderParameterKidContext,
+        iana::HeaderParameterX5Chain,
+        iana::HeaderParameterCuphNonce,
+    ] {
+        let mut recipient = Recipient::new();
+        recipient
+            .unprotected
+            .insert(registered_bstr_label, vec![0xAA; 16]);
+        recipient.ciphertext = Some(vec![0xBB; 16]);
+        assert!(
+            recipient.validate().is_err(),
+            "missing alg must not be bypassed by registered header {registered_bstr_label}"
+        );
+
+        let wire = cbor2::to_vec(&(
+            serde_bytes::Bytes::new(&[]),
+            &recipient.unprotected,
+            serde_bytes::Bytes::new(&[0xBB; 16]),
+        ))
+        .unwrap();
+        assert!(
+            Recipient::from_slice(&wire).is_err(),
+            "wire decode must reject missing alg with registered header {registered_bstr_label}"
+        );
+    }
+}
+
+#[test]
+fn hpke_prepare_errors_preserve_headers_and_aborted_seal_blocks_setters() {
+    struct FailingSealer {
+        labels: HpkeHeaderLabels,
+        return_empty_enc: bool,
+    }
+    impl HpkeSealer for FailingSealer {
+        fn header_labels(&self) -> HpkeHeaderLabels {
+            self.labels.clone()
+        }
+        fn alg(&self) -> Option<Label> {
+            Some(DRAFT_HPKE_0.into())
+        }
+        fn kid(&self) -> Option<&[u8]> {
+            Some(b"bob")
+        }
+        fn seal(&self, _info: &[u8], _aad: &[u8], _plaintext: &[u8]) -> Result<HpkeSealed, Error> {
+            if self.return_empty_enc {
+                Ok(HpkeSealed {
+                    enc: Vec::new(),
+                    ciphertext: vec![1, 2, 3],
+                })
+            } else {
+                Err(Error::custom("simulated seal failure"))
+            }
+        }
+    }
+
+    let labels = HpkeHeaderLabels::new(DRAFT_HPKE_EK, DRAFT_HPKE_PSK_ID);
+
+    // Prepare errors must not leave alg or kid behind on protected/unprotected.
+    let mut msg = Encrypt0Message::new(Some(b"payload".to_vec()));
+    msg.protected.insert(DRAFT_HPKE_PSK_ID, b"wrong".to_vec());
+    let before_protected = msg.protected.clone();
+    let before_unprotected = msg.unprotected.clone();
+    assert!(msg
+        .prepare_hpke_encryption(
+            &labels,
+            Some(DRAFT_HPKE_0.into()),
+            Some(b"bob"),
+            Some(b"expected"),
+            None,
+            None,
+        )
+        .is_err());
+    assert_eq!(msg.protected, before_protected);
+    assert_eq!(msg.unprotected, before_unprotected);
+    assert!(msg
+        .prepare_hpke_encryption(
+            &labels,
+            Some(DRAFT_HPKE_0.into()),
+            Some(b"bob"),
+            None,
+            None,
+            None,
+        )
+        .is_err());
+    assert_eq!(msg.protected, before_protected);
+    assert_eq!(msg.unprotected, before_unprotected);
+
+    // Invalid crit / bucket collision rolls back newly inserted headers.
+    let mut bad_crit = Encrypt0Message::new(Some(b"payload".to_vec()));
+    bad_crit.protected.set_crit(["missing-ext"]);
+    let before_crit_p = bad_crit.protected.clone();
+    let before_crit_u = bad_crit.unprotected.clone();
+    assert!(bad_crit
+        .prepare_hpke_encryption(
+            &labels,
+            Some(DRAFT_HPKE_0.into()),
+            Some(b"bob"),
+            Some(b"psk-1"),
+            None,
+            None,
+        )
+        .is_err());
+    assert_eq!(bad_crit.protected, before_crit_p);
+    assert_eq!(bad_crit.unprotected, before_crit_u);
+
+    // Listing psk_id in crit before prepare_hpke_encryption still works when psk_id is supplied.
+    let mut crit_psk = Encrypt0Message::new(Some(b"payload".to_vec()));
+    crit_psk.protected.set_crit([DRAFT_HPKE_PSK_ID]);
+    assert!(crit_psk
+        .prepare_hpke_encryption(
+            &labels,
+            Some(DRAFT_HPKE_0.into()),
+            Some(b"bob"),
+            Some(b"psk-1"),
+            None,
+            None,
+        )
+        .is_ok());
+
+    // Aborted one-step hpke_encrypt clears stale ek and blocks two-step setters.
+    let ok_sealer = ToyHpke::new(DRAFT_HPKE_0, Some(b"bob"), None);
+    let mut aborted = Encrypt0Message::new(Some(b"payload".to_vec()));
+    aborted.hpke_encrypt(&ok_sealer, None, None).unwrap();
+    assert!(aborted.unprotected.contains_key(DRAFT_HPKE_EK));
+
+    for return_empty_enc in [false, true] {
+        let failing = FailingSealer {
+            labels: labels.clone(),
+            return_empty_enc,
+        };
+        assert!(aborted.hpke_encrypt(&failing, None, None).is_err());
+        assert!(!aborted.unprotected.contains_key(DRAFT_HPKE_EK));
+        assert!(matches!(aborted.to_vec(), Err(Error::InvalidState(_))));
+        assert!(matches!(
+            aborted.set_ciphertext([1, 2, 3], false),
+            Err(Error::InvalidState(_))
+        ));
+        assert!(matches!(
+            aborted.set_hpke_ciphertext(&labels, [1], [2], false),
+            Err(Error::InvalidState(_))
+        ));
+    }
+    // Re-running a valid one-step hpke_encrypt recovers cleanly.
+    aborted.hpke_encrypt(&ok_sealer, None, None).unwrap();
+    assert!(aborted.to_vec().is_ok());
+
+    // Recipient prepare errors leave headers unchanged, pending_hpke blocks decryption,
+    // and direct set_hpke_encrypted_cek binds protected_raw against later mutations.
+    let mut recipient = Recipient::new();
+    recipient.protected.set_crit(["missing-ext"]);
+    let before_rp = recipient.protected.clone();
+    let before_ru = recipient.unprotected.clone();
+    assert!(recipient
+        .prepare_hpke_cek_encryption(
+            &labels,
+            Some(DRAFT_HPKE_0_KE.into()),
+            Some(b"bob"),
+            Some(b"psk-1"),
+            iana::AlgorithmA128GCM,
+            None,
+            None,
+        )
+        .is_err());
+    assert_eq!(recipient.protected, before_rp);
+    assert_eq!(recipient.unprotected, before_ru);
+
+    let mut pending_rec = Recipient::new();
+    pending_rec
+        .prepare_hpke_cek_encryption(
+            &labels,
+            Some(DRAFT_HPKE_0_KE.into()),
+            Some(b"bob"),
+            None,
+            iana::AlgorithmA128GCM,
+            None,
+            None,
+        )
+        .unwrap();
+    pending_rec.ciphertext = Some(vec![0xAA; 16]);
+    pending_rec
+        .unprotected
+        .insert(DRAFT_HPKE_EK, vec![0xBB; 32]);
+    assert!(matches!(
+        pending_rec.prepare_hpke_cek_decryption(
+            &labels,
+            Some(DRAFT_HPKE_0_KE.into()),
+            None,
+            iana::AlgorithmA128GCM,
+            None,
+            None,
+            &[],
+        ),
+        Err(Error::InvalidState(_))
+    ));
+
+    let mut direct_rec = Recipient::new();
+    direct_rec.protected.set_alg(DRAFT_HPKE_0_KE);
+    direct_rec
+        .set_hpke_encrypted_cek(&labels, vec![0x11; 32], vec![0x22; 16])
+        .unwrap();
+    assert!(direct_rec.protected_raw().is_some());
+    direct_rec.protected.set_kid(b"tampered".to_vec());
+    assert!(direct_rec.validate().is_err());
+    assert!(direct_rec.to_vec().is_err());
+}
+
+#[test]
+fn hpke_decryption_rejects_empty_ciphertext_empty_expected_psk_and_mutated_headers_before_kid() {
+    let labels = HpkeHeaderLabels::new(DRAFT_HPKE_EK, DRAFT_HPKE_PSK_ID);
+    let bob = ToyHpke::new(DRAFT_HPKE_0, Some(b"bob"), Some(b"psk-1"));
+    let alice = ToyHpke::new(DRAFT_HPKE_0, Some(b"alice"), Some(b"psk-1"));
+
+    let mut msg = Encrypt0Message::new(Some(b"secret".to_vec()));
+    let wire = msg.hpke_encrypt_and_encode(&bob, None, None).unwrap();
+    let decoded = Encrypt0Message::from_slice(&wire).unwrap();
+
+    // Empty expected_psk_id is rejected as invalid configuration, not a Verify mismatch.
+    let err = decoded
+        .prepare_hpke_decryption(&labels, Some(DRAFT_HPKE_0.into()), Some(b""), None, None)
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("non-empty psk_id"),
+        "unexpected error: {err}"
+    );
+
+    // Mutated protected header is caught before kid comparison.
+    let mut tampered = decoded.clone();
+    tampered.protected.insert("extra", 1i64);
+    let err = tampered.hpke_decrypt(&alice, None, None).unwrap_err();
+    assert!(
+        !format!("{err}").contains("kid mismatch"),
+        "protected tampering should fail before kid check, got: {err}"
+    );
+
+    // Empty embedded HPKE ciphertext is rejected by prepare and decrypt.
+    let mut protected = Header::new();
+    protected.set_alg(DRAFT_HPKE_0);
+    let mut unprotected = Header::new();
+    unprotected.insert(DRAFT_HPKE_EK, vec![0x11; 32]);
+    let empty_ct_wire = cbor2::to_vec(&(
+        serde_bytes::ByteBuf::from(protected.to_vec().unwrap()),
+        unprotected,
+        serde_bytes::Bytes::new(&[]),
+    ))
+    .unwrap();
+    let mut empty_ct = Encrypt0Message::from_slice(&empty_ct_wire).unwrap();
+    assert!(empty_ct
+        .prepare_hpke_decryption(&labels, Some(DRAFT_HPKE_0.into()), None, None, None)
+        .is_err());
+    let base_bob = ToyHpke::new(DRAFT_HPKE_0, None, None);
+    assert!(empty_ct.hpke_decrypt(&base_bob, None, None).is_err());
+
+    // Empty detached HPKE ciphertext is also rejected.
+    let mut detached_msg = Encrypt0Message::new(Some(b"secret".to_vec()));
+    let (detached_wire, _) = detached_msg
+        .hpke_encrypt_detached_and_encode(&base_bob, None, None)
+        .unwrap();
+    assert!(Encrypt0Message::hpke_decrypt_detached_and_decode(
+        &base_bob,
+        &detached_wire,
+        &[],
+        None,
+        None,
+    )
+    .is_err());
+
+    // Recipient bucket collision / protected mutation is caught before kid mismatch.
+    let bob_ke = ToyHpke::new(DRAFT_HPKE_0_KE, Some(b"bob"), None);
+    let alice_ke = ToyHpke::new(DRAFT_HPKE_0_KE, Some(b"alice"), None);
+    let mut recipient = Recipient::new();
+    recipient
+        .hpke_encrypt_cek(&bob_ke, iana::AlgorithmA128GCM, &[0x33; 16], None, None)
+        .unwrap();
+    recipient.protected.insert("tampered", true);
+    let err = recipient
+        .hpke_decrypt_cek(&alice_ke, iana::AlgorithmA128GCM, None, None)
+        .unwrap_err();
+    assert!(
+        !format!("{err}").contains("kid mismatch"),
+        "recipient protected tampering should fail before kid check, got: {err}"
+    );
 }
 
 // ============================================================================

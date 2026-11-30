@@ -53,7 +53,7 @@ impl HpkeHeaderLabels {
     }
 
     /// Validates that the configured labels are distinct and do not collide
-    /// with core RFC 9052 header parameters.
+    /// with reserved or registered non-HPKE COSE header parameters.
     pub fn validate(&self) -> Result<(), Error> {
         if self.ek == self.psk_id {
             return Err(Error::Custom(
@@ -63,7 +63,7 @@ impl HpkeHeaderLabels {
         for (label, name) in [(&self.ek, "ek"), (&self.psk_id, "psk_id")] {
             if !can_be_hpke_label(label) {
                 return Err(Error::Custom(format!(
-                    "COSE-HPKE {name} label {label} collides with a reserved RFC 9052 header parameter"
+                    "COSE-HPKE {name} label {label} collides with a reserved or registered COSE header parameter"
                 )));
             }
         }
@@ -72,7 +72,21 @@ impl HpkeHeaderLabels {
 }
 
 pub(crate) fn can_be_hpke_label(label: &Label) -> bool {
-    label != &Label::Int(iana::HeaderParameterReserved) && !crate::is_understood_header(label)
+    !matches!(
+        label,
+        Label::Int(
+            iana::HeaderAlgorithmParameterC5uSender..=iana::HeaderAlgorithmParameterSalt
+            | iana::HeaderAlgorithmParameterStaticKeyId..=iana::HeaderAlgorithmParameterEphemeralKey
+            | iana::HeaderParameterReserved
+            | iana::HeaderParameterAlg..=iana::HeaderParameterCounterSignature
+            | iana::HeaderParameterCounterSignature0..=iana::HeaderParameterTyp
+            | iana::HeaderParameterC5t..=iana::HeaderParameterC5c
+            | iana::HeaderParameterX5Bag..=iana::HeaderParameterX5U
+            | iana::HeaderParameterCuphNonce..=iana::HeaderParameterPayloadLocation
+            | iana::HeaderParameter3161Ttc..=iana::HeaderParameter3161Ctt
+            | iana::HeaderParameterReceipts..=iana::HeaderParameterVdp,
+        )
+    )
 }
 
 /// Inputs outside the authenticated protected header that must still identify
@@ -451,45 +465,29 @@ pub(crate) fn prepare_hpke_headers(
     require_nonempty_psk_id(psk_id)?;
     let has_kid = checked_kid(protected, unprotected, kid)?.is_some();
 
-    if let Some(alg) = alg {
-        match protected.alg()? {
+    let insert_alg = match alg {
+        Some(alg) => match protected.alg()? {
             Some(existing) if existing != alg => {
                 return Err(Error::AlgorithmMismatch {
                     declared: existing.to_string(),
                     expected: alg.to_string(),
                 });
             }
-            Some(_) => {}
-            None => {
-                protected.set_alg(alg);
-            }
-        }
-    }
+            Some(_) => None,
+            None => Some(alg),
+        },
+        None => None,
+    };
 
-    if let Some(kid) = kid {
-        if !has_kid {
-            if kid_in_protected {
-                protected.set_kid(kid.to_vec());
-            } else {
-                unprotected.set_kid(kid.to_vec());
-            }
-        }
-    }
-
-    match psk_id {
+    let insert_psk_id = match psk_id {
         Some(expected_psk_id) => match protected.get_bytes(labels.psk_id.clone())? {
             Some(existing) if existing != expected_psk_id => {
                 return Err(Error::Custom(
                     "COSE-HPKE protected psk_id does not match the supplied psk_id".into(),
                 ));
             }
-            Some(_) => {}
-            None => {
-                protected.insert(
-                    labels.psk_id.clone(),
-                    Value::Bytes(expected_psk_id.to_vec()),
-                );
-            }
+            Some(_) => None,
+            None => Some(expected_psk_id),
         },
         None => {
             if protected.contains_key(labels.psk_id.clone()) {
@@ -497,11 +495,57 @@ pub(crate) fn prepare_hpke_headers(
                     "COSE-HPKE mode_base must not carry a psk_id header parameter".into(),
                 ));
             }
+            None
+        }
+    };
+
+    let inserted_alg = if let Some(alg) = insert_alg {
+        protected.set_alg(alg);
+        true
+    } else {
+        false
+    };
+
+    let mut inserted_kid_protected = false;
+    let mut inserted_kid_unprotected = false;
+    if let Some(kid) = kid {
+        if !has_kid {
+            if kid_in_protected {
+                protected.set_kid(kid.to_vec());
+                inserted_kid_protected = true;
+            } else {
+                unprotected.set_kid(kid.to_vec());
+                inserted_kid_unprotected = true;
+            }
         }
     }
 
-    validate_header_buckets(protected, unprotected)?;
-    encode_protected(protected)
+    let inserted_psk_id = if let Some(psk_id) = insert_psk_id {
+        protected.insert(labels.psk_id.clone(), Value::Bytes(psk_id.to_vec()));
+        true
+    } else {
+        false
+    };
+
+    match validate_header_buckets(protected, unprotected).and_then(|()| encode_protected(protected))
+    {
+        Ok(raw) => Ok(raw),
+        Err(err) => {
+            if inserted_alg {
+                protected.remove(iana::HeaderParameterAlg);
+            }
+            if inserted_kid_protected {
+                protected.remove(iana::HeaderParameterKid);
+            }
+            if inserted_kid_unprotected {
+                unprotected.remove(iana::HeaderParameterKid);
+            }
+            if inserted_psk_id {
+                protected.remove(labels.psk_id.clone());
+            }
+            Err(err)
+        }
+    }
 }
 
 pub(crate) fn extract_hpke_decryption_headers<'a>(
@@ -513,6 +557,7 @@ pub(crate) fn extract_hpke_decryption_headers<'a>(
     understood_critical_headers: &[Label],
 ) -> Result<(&'a [u8], Option<Vec<u8>>), Error> {
     validate_hpke_header_placement(protected, unprotected, labels)?;
+    require_nonempty_psk_id(expected_psk_id)?;
 
     let psk_id_header = protected.get_bytes(labels.psk_id.clone())?;
     let psk_id = match (expected_psk_id, psk_id_header) {

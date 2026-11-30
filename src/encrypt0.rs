@@ -170,13 +170,21 @@ impl Encrypt0Message {
         ciphertext: impl Into<Vec<u8>>,
         detached: bool,
     ) -> Result<(), Error> {
-        if let util::OperationState::Awaiting(inputs) = &self.state {
-            let PendingEncryption::Aead(inputs) = inputs else {
+        match &self.state {
+            util::OperationState::Awaiting(PendingEncryption::Aead(inputs)) => {
+                inputs.check(self.payload.as_deref(), &self.unprotected)?;
+            }
+            util::OperationState::Awaiting(PendingEncryption::Hpke(_, _)) => {
                 return Err(Error::invalid_state(
                     "use set_hpke_ciphertext after preparing COSE-HPKE encryption",
                 ));
-            };
-            inputs.check(self.payload.as_deref(), &self.unprotected)?;
+            }
+            util::OperationState::Prepared => {
+                return Err(Error::invalid_state(
+                    "Encrypt0Message has an aborted encryption; call prepare_encryption before set_ciphertext",
+                ));
+            }
+            util::OperationState::New | util::OperationState::Complete => {}
         }
         util::sync_protected_raw(
             &self.protected,
@@ -427,6 +435,7 @@ impl Encrypt0Message {
             psk_id,
         )?;
         let aad = Self::to_be_encrypted(&protected_raw, external_aad.unwrap_or(&[]))?;
+        self.unprotected.remove(labels.ek.clone());
         self.protected_raw = protected_raw;
         self.state = util::OperationState::Prepared;
         self.ciphertext.clear();
@@ -447,20 +456,28 @@ impl Encrypt0Message {
         ciphertext: impl Into<Vec<u8>>,
         detached: bool,
     ) -> Result<(), Error> {
-        if let util::OperationState::Awaiting(inputs) = &self.state {
-            let PendingEncryption::Hpke(payload, headers) = inputs else {
+        match &self.state {
+            util::OperationState::Awaiting(PendingEncryption::Hpke(payload, headers)) => {
+                headers.check(labels, &self.unprotected)?;
+                payload.check(self.payload.as_deref())?;
+            }
+            util::OperationState::Awaiting(PendingEncryption::Aead(_)) => {
                 return Err(Error::invalid_state(
                     "use set_ciphertext after preparing AEAD encryption",
                 ));
-            };
-            headers.check(labels, &self.unprotected)?;
-            payload.check(self.payload.as_deref())?;
+            }
+            util::OperationState::Prepared => {
+                return Err(Error::invalid_state(
+                    "Encrypt0Message has an aborted encryption; call prepare_hpke_encryption before set_hpke_ciphertext",
+                ));
+            }
+            util::OperationState::New | util::OperationState::Complete => {}
         }
         hpke::validate_hpke_header_placement(&self.protected, &self.unprotected, labels)?;
-        util::sync_protected_raw(
+        let new_protected_raw = util::protected_raw_for_result(
             &self.protected,
             &self.unprotected,
-            &mut self.protected_raw,
+            &self.protected_raw,
             &self.state,
         )?;
         self.ciphertext = HpkeSealed {
@@ -468,6 +485,9 @@ impl Encrypt0Message {
             ciphertext: ciphertext.into(),
         }
         .attach(&mut self.unprotected, labels)?;
+        if let Some(raw) = new_protected_raw {
+            self.protected_raw = raw;
+        }
         self.ciphertext_detached = detached;
         self.state = util::OperationState::Complete;
         Ok(())
@@ -500,6 +520,9 @@ impl Encrypt0Message {
         self.state
             .require_complete("Encrypt0Message must be decoded before decrypting")?;
         validate_layer(&self.protected, &self.unprotected, &self.protected_raw)?;
+        if !self.ciphertext_detached && self.ciphertext.is_empty() {
+            return Err(Error::custom("COSE-HPKE ciphertext must not be empty"));
+        }
         let (enc, resolved_psk_id) = hpke::extract_hpke_decryption_headers(
             &self.protected,
             &self.unprotected,
@@ -624,7 +647,6 @@ impl Encrypt0Message {
         external_aad: Option<&[u8]>,
         info: Option<&[u8]>,
     ) -> Result<Vec<u8>, Error> {
-        hpke::checked_kid(&self.protected, &self.unprotected, opener.kid())?;
         let context = self.prepare_hpke_decryption_with_crit(
             &opener.header_labels(),
             opener.alg(),
@@ -633,6 +655,10 @@ impl Encrypt0Message {
             info,
             opener.understood_critical_headers(),
         )?;
+        hpke::checked_kid(&self.protected, &self.unprotected, opener.kid())?;
+        if ciphertext.is_empty() {
+            return Err(Error::custom("COSE-HPKE ciphertext must not be empty"));
+        }
         opener.open(&context.enc, &context.info, &context.aad, ciphertext)
     }
 

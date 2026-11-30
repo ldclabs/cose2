@@ -280,7 +280,8 @@ PQ/T hybrid ciphersuite registrations are tracked separately. [COSE-HPKE draft-2
 
 - **Header labels.** Pass the agreed `ek` and `psk_id` labels to
   `HpkeHeaderLabels::new`. Draft-27 examples use `(-4, -5)`. Validation
-  rejects equal labels and collisions with core labels `0..=7`.
+  rejects equal labels and collisions with reserved or registered non-HPKE COSE
+  header parameters.
 - **Provider inputs.** A declared `alg` goes in `protected`. Both parties can
   agree on the suite out of band and omit `alg`. Base mode omits `psk_id`.
   PSK mode requires a nonempty `psk_id` in `protected`. When the provider and

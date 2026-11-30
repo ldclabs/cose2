@@ -147,12 +147,14 @@ impl Recipient {
             true,
             psk_id,
         )?;
+        let pending = hpke::PreparedHpkeHeaders::new(labels, &self.unprotected)?;
         self.protected_raw = Some(protected_raw);
         let info = self
             .hpke_recipient_structure(next_layer_alg, extra_info)?
             .to_vec()?;
+        self.unprotected.remove(labels.ek.clone());
         self.ciphertext = None;
-        self.pending_hpke = Some(hpke::PreparedHpkeHeaders::new(labels, &self.unprotected)?);
+        self.pending_hpke = Some(pending);
         Ok(HpkeContext {
             aad: external_aad.unwrap_or(&[]).to_vec(),
             info,
@@ -176,16 +178,24 @@ impl Recipient {
                 "COSE-HPKE recipient must not contain nested recipients".into(),
             ));
         }
-        if let Some(raw) = &self.protected_raw {
-            crate::header::validate_protected_state(&self.protected, raw)?;
-        }
         hpke::validate_hpke_header_placement(&self.protected, &self.unprotected, labels)?;
         validate_header_buckets(&self.protected, &self.unprotected)?;
+        let new_protected_raw = match &self.protected_raw {
+            Some(raw) => {
+                crate::header::validate_protected_state(&self.protected, raw)?;
+                None
+            }
+            None => Some(encode_protected(&self.protected)?),
+        };
         let sealed = HpkeSealed {
             enc: enc.into(),
             ciphertext: ciphertext.into(),
         };
-        self.store_hpke_cek(labels, sealed)
+        self.store_hpke_cek(labels, sealed)?;
+        if let Some(raw) = new_protected_raw {
+            self.protected_raw = Some(raw);
+        }
+        Ok(())
     }
 
     fn store_hpke_cek(
@@ -211,6 +221,11 @@ impl Recipient {
         external_aad: Option<&[u8]>,
         understood_critical_headers: &[Label],
     ) -> Result<HpkeDecryptContext, Error> {
+        if self.pending_hpke.is_some() {
+            return Err(Error::invalid_state(
+                "COSE-HPKE recipient is awaiting the encrypted CEK",
+            ));
+        }
         self.validate_hpke_key_encryption()?;
         validate_header_buckets(&self.protected, &self.unprotected)?;
         if let Some(raw) = &self.protected_raw {
@@ -273,7 +288,6 @@ impl Recipient {
         extra_info: Option<&[u8]>,
         external_aad: Option<&[u8]>,
     ) -> Result<Vec<u8>, Error> {
-        hpke::checked_kid(&self.protected, &self.unprotected, opener.kid())?;
         let labels = opener.header_labels();
         let context = self.prepare_hpke_cek_decryption(
             &labels,
@@ -284,6 +298,7 @@ impl Recipient {
             external_aad,
             opener.understood_critical_headers(),
         )?;
+        hpke::checked_kid(&self.protected, &self.unprotected, opener.kid())?;
         let ciphertext = self
             .ciphertext
             .as_deref()
