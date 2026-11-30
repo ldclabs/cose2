@@ -57,13 +57,13 @@ pub use validation::{
 };
 
 /// COSE header parameter `sd_claims`.
-pub const HEADER_SD_CLAIMS: i64 = 17;
+pub const HEADER_SD_CLAIMS: i64 = cose2::iana::HeaderParameterSdClaims;
 /// COSE header parameter `sd_alg`.
-pub const HEADER_SD_ALG: i64 = 170;
+pub const HEADER_SD_ALG: i64 = cose2::iana::HeaderParameterSdAlg;
 /// COSE header parameter `sd_aead_encrypted_claims`.
-pub const HEADER_SD_AEAD_ENCRYPTED_CLAIMS: i64 = 171;
+pub const HEADER_SD_AEAD_ENCRYPTED_CLAIMS: i64 = cose2::iana::HeaderParameterSdAeadEncryptedClaims;
 /// COSE header parameter `sd_aead`.
-pub const HEADER_SD_AEAD: i64 = 172;
+pub const HEADER_SD_AEAD: i64 = cose2::iana::HeaderParameterSdAead;
 /// COSE header parameter `kcwt` used by Key Binding Tokens.
 pub const HEADER_KCWT: i64 = cose2::iana::HeaderParameterKcwt;
 /// COSE header parameter `CWT_Claims`.

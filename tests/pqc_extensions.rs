@@ -805,10 +805,22 @@ fn hpke_header_labels_validation() {
         iana::HeaderParameterCounterSignature0,
         iana::HeaderParameterKidContext,
         iana::HeaderParameterTyp,
+        iana::HeaderParameterSdClaims,
         iana::HeaderParameterC5c,
         iana::HeaderParameterX5Chain,
+        iana::HeaderParameterSdAlg,
+        iana::HeaderParameterSdAeadEncryptedClaims,
+        iana::HeaderParameterSdAead,
         iana::HeaderParameterCuphNonce,
         iana::HeaderParameterPayloadHashAlg,
+        iana::HeaderParameterX5Ts,
+        iana::HeaderParameterSrCms,
+        iana::HeaderParameterSigPl,
+        iana::HeaderParameterSrAts,
+        iana::HeaderParameterAdoTst,
+        iana::HeaderParameterSigPId,
+        iana::HeaderParameterSigD,
+        iana::HeaderParameterUHeaders,
         iana::HeaderParameter3161Ttc,
         iana::HeaderParameterReceipts,
     ] {
@@ -1460,6 +1472,8 @@ fn recipient_missing_alg_rejects_registered_non_hpke_headers() {
         iana::HeaderParameterKidContext,
         iana::HeaderParameterX5Chain,
         iana::HeaderParameterCuphNonce,
+        iana::HeaderParameterSdClaims,
+        iana::HeaderParameterUHeaders,
     ] {
         let mut recipient = Recipient::new();
         recipient

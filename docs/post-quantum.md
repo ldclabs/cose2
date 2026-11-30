@@ -35,8 +35,9 @@ This matrix covers `cose2 0.7.0` and `sd-cwt 0.5.0`. Draft status was checked on
 
 > **Why unassigned draft numbers are excluded from `cose2::iana`:** CI runs
 > `scripts/check_iana_algorithms.py` against the live IANA `cose.xml` snapshot
-> across five registries (`algorithms`, `header-algorithm-parameters`,
-> `key-common-parameters`, `key-type`, and `key-type-parameters`). Drafts
+> across six registries (`algorithms`, `header-parameters`,
+> `header-algorithm-parameters`, `key-common-parameters`, `key-type`, and
+> `key-type-parameters`). Drafts
 > actively collide on tentative values (for example, `cose-sphincs-plus-11`
 > lists `-51/-52` which are already assigned to `ESP384`/`ESP512`, and
 > `cose-falcon` overlaps with `pq-composite-sigs` on `-54/-55`). Keeping

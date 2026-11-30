@@ -96,7 +96,9 @@ impl Recipient {
     }
 
     /// Returns the preserved protected-header bytes when this recipient came
-    /// from the wire or was prepared for HPKE key encryption.
+    /// from the wire, was prepared for HPKE key encryption, or has COSE-HPKE
+    /// output attached. Change [`protected`](Self::protected) only before
+    /// these bytes are fixed.
     pub fn protected_raw(&self) -> Option<&[u8]> {
         self.protected_raw.as_deref()
     }

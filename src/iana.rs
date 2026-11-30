@@ -228,6 +228,9 @@ pub const HeaderParameterKccs: i64 = 14;
 pub const HeaderParameterCwtClaims: i64 = 15;
 /// Content type of the complete COSE object (`typ`, uint / tstr, RFC 9596).
 pub const HeaderParameterTyp: i64 = 16;
+/// Selectively disclosed claims (`sd_claims`, `[+ bstr]`). Temporary
+/// registration for `draft-ietf-spice-sd-cwt`.
+pub const HeaderParameterSdClaims: i64 = 17;
 /// Hash of a C509Certificate (`c5t`, COSE_CertHash).
 pub const HeaderParameterC5t: i64 = 22;
 /// URI pointing to a C509 certificate (`c5u`, uri).
@@ -244,6 +247,15 @@ pub const HeaderParameterX5Chain: i64 = 33;
 pub const HeaderParameterX5T: i64 = 34;
 /// URI pointing to an X.509 certificate (uri).
 pub const HeaderParameterX5U: i64 = 35;
+/// Hash algorithm used for redacting disclosures (`sd_alg`, int). Temporary
+/// registration for `draft-ietf-spice-sd-cwt`.
+pub const HeaderParameterSdAlg: i64 = 170;
+/// AEAD-encrypted selectively disclosed claims (`sd_aead_encrypted_claims`).
+/// Temporary registration for `draft-ietf-spice-sd-cwt`.
+pub const HeaderParameterSdAeadEncryptedClaims: i64 = 171;
+/// AEAD algorithm used for encrypting disclosures (`sd_aead`, uint). Temporary
+/// registration for `draft-ietf-spice-sd-cwt`.
+pub const HeaderParameterSdAead: i64 = 172;
 /// Challenge Nonce (bstr).
 pub const HeaderParameterCuphNonce: i64 = 256;
 /// Public Key (array).
@@ -254,6 +266,22 @@ pub const HeaderParameterPayloadHashAlg: i64 = 258;
 pub const HeaderParameterPreimageContentType: i64 = 259;
 /// String or URI hint for locating the hashed preimage (tstr, RFC 9995).
 pub const HeaderParameterPayloadLocation: i64 = 260;
+/// Array of COSE_CertHash values (`x5ts`, ETSI CB-AdES).
+pub const HeaderParameterX5Ts: i64 = 261;
+/// Signer commitments and optional qualifiers (`srCms`, ETSI CB-AdES).
+pub const HeaderParameterSrCms: i64 = 262;
+/// Location where the signature was generated (`sigPl`, map, ETSI CB-AdES).
+pub const HeaderParameterSigPl: i64 = 263;
+/// Attributes claimed or certified for the signer (`srAts`, map, ETSI CB-AdES).
+pub const HeaderParameterSrAts: i64 = 264;
+/// Electronic time-stamps over the signed data (`adoTst`, map, ETSI CB-AdES).
+pub const HeaderParameterAdoTst: i64 = 265;
+/// Signature policy identifier (`sigPId`, map, ETSI CB-AdES).
+pub const HeaderParameterSigPId: i64 = 266;
+/// References to detached signed data objects (`sigD`, map, ETSI CB-AdES).
+pub const HeaderParameterSigD: i64 = 267;
+/// Additional CBOR elements placed with the signature (`uHeaders`, `[+ bstr]`, ETSI CB-AdES).
+pub const HeaderParameterUHeaders: i64 = 268;
 /// RFC 3161 Time-Stamp Token of the COSE target (`3161-ttc`, RFC 9921).
 pub const HeaderParameter3161Ttc: i64 = 269;
 /// RFC 3161 Time-Stamp Token of the COSE countersignature target (`3161-ctt`, RFC 9921).

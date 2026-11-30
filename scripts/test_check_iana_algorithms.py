@@ -11,6 +11,12 @@ SAMPLE_XML = """<?xml version='1.0' encoding='UTF-8'?>
     <record><name>Reserved</name><value>0</value></record>
     <record><name>ML-DSA-44</name><value>-48</value></record>
   </registry>
+  <registry id="header-parameters">
+    <record><name>Reserved</name><label>0</label></record>
+    <record><name>alg</name><label>1</label></record>
+    <record><name>Unassigned</name><label>18-21</label></record>
+    <record><name>x5ts</name><label>261</label></record>
+  </registry>
   <registry id="header-algorithm-parameters">
     <record><name>ephemeral key</name><label>-1</label></record>
   </registry>
@@ -32,6 +38,9 @@ SAMPLE_XML = """<?xml version='1.0' encoding='UTF-8'?>
 SAMPLE_IANA_RS = """
 pub const AlgorithmReserved: i64 = 0;
 pub const AlgorithmML_DSA_44: i64 = -48;
+pub const HeaderParameterReserved: i64 = 0;
+pub const HeaderParameterAlg: i64 = 1;
+pub const HeaderParameterX5Ts: i64 = 261;
 pub const HeaderAlgorithmParameterEphemeralKey: i64 = -1;
 pub const KeyParameterReserved: i64 = 0;
 pub const KeyParameterKty: i64 = 1;
@@ -53,7 +62,21 @@ class CheckIanaAlgorithmsTests(unittest.TestCase):
             errors, summary = check_iana_source(xml_path, iana_path)
             self.assertEqual(errors, [])
             self.assertIn("1 algorithms", summary)
+            self.assertIn("2 header parameters", summary)
             self.assertIn("2 key type parameters", summary)
+
+    def test_missing_header_parameter_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xml_path = Path(tmp) / "cose.xml"
+            iana_path = Path(tmp) / "iana.rs"
+            xml_path.write_text(SAMPLE_XML, encoding="utf-8")
+            iana_path.write_text(
+                SAMPLE_IANA_RS.replace("pub const HeaderParameterX5Ts: i64 = 261;\n", ""),
+                encoding="utf-8",
+            )
+
+            errors, _ = check_iana_source(xml_path, iana_path)
+            self.assertIn("missing IANA COSE header parameter 261: x5ts", errors)
 
     def test_missing_akp_key_type_and_params_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1189,6 +1189,15 @@ fn sd_cwt_accepts_ml_dsa_algorithms_and_reuses_cose2_iana_headers() {
     assert_eq!(sd_cwt::HEADER_KCWT, iana::HeaderParameterKcwt);
     assert_eq!(HEADER_CWT_CLAIMS, iana::HeaderParameterCwtClaims);
     assert_eq!(HEADER_TYP, iana::HeaderParameterTyp);
+    assert_eq!(
+        (
+            HEADER_SD_CLAIMS,
+            sd_cwt::HEADER_SD_ALG,
+            HEADER_SD_AEAD_ENCRYPTED_CLAIMS,
+            sd_cwt::HEADER_SD_AEAD,
+        ),
+        (17, 170, 171, 172)
+    );
 
     for alg in [
         iana::AlgorithmML_DSA_44,

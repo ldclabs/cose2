@@ -79,11 +79,11 @@ pub(crate) fn can_be_hpke_label(label: &Label) -> bool {
             | iana::HeaderAlgorithmParameterStaticKeyId..=iana::HeaderAlgorithmParameterEphemeralKey
             | iana::HeaderParameterReserved
             | iana::HeaderParameterAlg..=iana::HeaderParameterCounterSignature
-            | iana::HeaderParameterCounterSignature0..=iana::HeaderParameterTyp
+            | iana::HeaderParameterCounterSignature0..=iana::HeaderParameterSdClaims
             | iana::HeaderParameterC5t..=iana::HeaderParameterC5c
             | iana::HeaderParameterX5Bag..=iana::HeaderParameterX5U
-            | iana::HeaderParameterCuphNonce..=iana::HeaderParameterPayloadLocation
-            | iana::HeaderParameter3161Ttc..=iana::HeaderParameter3161Ctt
+            | iana::HeaderParameterSdAlg..=iana::HeaderParameterSdAead
+            | iana::HeaderParameterCuphNonce..=iana::HeaderParameter3161Ctt
             | iana::HeaderParameterReceipts..=iana::HeaderParameterVdp,
         )
     )

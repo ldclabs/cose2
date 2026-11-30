@@ -106,6 +106,16 @@ def check_iana_source(xml_path: Path, iana_path: Path) -> tuple[list[str], str]:
         )
     )
 
+    header_params = parse_registry(root, "header-parameters", "label")
+    errors.extend(
+        check_exact_set(
+            "COSE header parameter",
+            header_params,
+            extract_constants(source, "HeaderParameter"),
+            reserved_constant="HeaderParameterReserved",
+        )
+    )
+
     header_alg_params = parse_registry(root, "header-algorithm-parameters", "label")
     errors.extend(
         check_exact_set(
@@ -150,7 +160,8 @@ def check_iana_source(xml_path: Path, iana_path: Path) -> tuple[list[str], str]:
         )
 
     summary = (
-        f"all {len(algorithms)} algorithms, {len(header_alg_params)} header algorithm parameters, "
+        f"all {len(algorithms)} algorithms, {len(header_params)} header parameters, "
+        f"{len(header_alg_params)} header algorithm parameters, "
         f"{len(key_common_params)} key common parameters, {len(key_types)} key types, and "
         f"{sum(len(p) for p in key_type_params.values())} key type parameters are represented"
     )
