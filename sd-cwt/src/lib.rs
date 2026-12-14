@@ -507,11 +507,16 @@ fn label_from_value(value: &Value) -> Result<Label, Error> {
 
 pub(crate) fn decode_definite_cbor(data: &[u8], limits: ProcessingLimits) -> Result<Value, Error> {
     cose2::validate_cbor(data, validation::definite_cbor_limits(limits))?;
-    cbor2::de::Deserializer::from_slice_with_recursion_limit(data, limits.max_depth)
-        .into_iter::<Value>()
-        .next()
-        .ok_or_else(|| Error::Cbor("unexpected end of CBOR".into()))?
-        .map_err(Error::from)
+    // The strict pass counts from zero. An empty container at max_depth
+    // still needs one slot in the cbor2 deserializer.
+    cbor2::de::Deserializer::from_slice_with_recursion_limit(
+        data,
+        limits.max_depth.saturating_add(1),
+    )
+    .into_iter::<Value>()
+    .next()
+    .ok_or_else(|| Error::Cbor("unexpected end of CBOR".into()))?
+    .map_err(Error::from)
 }
 
 pub(crate) fn decode_payload_claims_map(

@@ -370,18 +370,17 @@ impl Header {
                             "crit header parameter must not be empty".into(),
                         ));
                     }
-                    for (idx, item) in values.iter().enumerate() {
+                    let mut unique = std::collections::HashSet::with_capacity(values.len());
+                    for item in values {
                         let crit_label = crate::map::label_from_cbor_value(item)?;
-                        for prev in &values[..idx] {
-                            if crate::map::label_from_cbor_value(prev)? == crit_label {
-                                return Err(Error::Custom(format!(
-                                    "crit contains duplicate header label {crit_label}"
-                                )));
-                            }
-                        }
                         if !self.0.contains_label(&crit_label) {
                             return Err(Error::Custom(format!(
                                 "crit references absent protected header label {crit_label}"
+                            )));
+                        }
+                        if !unique.insert(crit_label) {
+                            return Err(Error::Custom(format!(
+                                "crit contains duplicate header label {item}"
                             )));
                         }
                     }
@@ -673,7 +672,12 @@ pub(crate) fn validate_layer(
     protected_raw: &[u8],
 ) -> Result<(), Error> {
     validate_header_buckets(protected, unprotected)?;
-    validate_protected_state_unchecked(protected, protected_raw)
+    validate_protected_state_unchecked(protected, protected_raw, |raw| {
+        // Message layers keep private, already validated bytes. Their depth
+        // may exceed the default when the caller selected custom limits.
+        let mut de = cbor2::de::Deserializer::from_slice_with_recursion_limit(raw, raw.len());
+        Ok(Header(CoseMap::deserialize_checked(&mut de)?))
+    })
 }
 
 /// Ensures that a public protected-header view still denotes the exact raw
@@ -683,7 +687,8 @@ pub(crate) fn validate_protected_state(
     protected_raw: &[u8],
 ) -> Result<(), Error> {
     protected.validate_common()?;
-    validate_protected_state_unchecked(protected, protected_raw)
+    // Standalone structures such as SuppPubInfo can supply raw bytes directly.
+    validate_protected_state_unchecked(protected, protected_raw, decode_protected)
 }
 
 pub(crate) fn encode_protected_or_raw<'a>(
@@ -702,6 +707,7 @@ pub(crate) fn encode_protected_or_raw<'a>(
 fn validate_protected_state_unchecked(
     protected: &Header,
     protected_raw: &[u8],
+    decode: impl FnOnce(&[u8]) -> Result<Header, Error>,
 ) -> Result<(), Error> {
     if protected.is_empty() && protected_raw.is_empty() {
         return Ok(());
@@ -712,8 +718,7 @@ fn validate_protected_state_unchecked(
     }
     // Decoded messages may retain non-preferred encodings. Compare their
     // meaning without replacing the bytes used by the cryptographic operation.
-    let decoded = decode_protected(protected_raw)?;
-    if encode_protected_unchecked(&decoded)? != current {
+    if protected_raw.is_empty() || encode_protected_unchecked(&decode(protected_raw)?)? != current {
         return Err(Error::InvalidState(
             "protected header changed after its authenticated bytes were prepared".into(),
         ));

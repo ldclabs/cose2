@@ -1028,6 +1028,26 @@ fn strict_sd_decoding_checks_the_embedded_protected_encoding_and_limits() {
     .unwrap();
     assert_eq!(decoded.protected_raw(), nonpreferred);
 
+    // Rechecking a verified nonpreferred header must honor the higher depth
+    // allowed when decoding it, while still detecting subsequent mutations.
+    let mut deep = nonpreferred.to_vec();
+    deep[0] = 0xa3;
+    deep.extend_from_slice(&[0x18, 99]);
+    deep.extend(std::iter::repeat_n(0x81, 130));
+    deep.push(0);
+    let limits = ProcessingLimits {
+        max_depth: 140,
+        ..Default::default()
+    };
+    let mut decoded = verify_and_decode_sd_cwt(&Toy, &wire(&deep), None, limits).unwrap();
+    assert_eq!(decoded.protected_raw(), deep);
+    assert_eq!(decoded.to_untagged_vec().unwrap(), wire(&deep));
+    decoded.protected.remove(99);
+    assert!(matches!(
+        decoded.validate_headers(),
+        Err(Error::InvalidState(_))
+    ));
+
     // The outer array has five items; the embedded header has more.
     protected.insert(99, Value::Array(vec![Value::from(0); 8]));
     let limits = ProcessingLimits {
@@ -1038,6 +1058,18 @@ fn strict_sd_decoding_checks_the_embedded_protected_encoding_and_limits() {
         verify_and_decode_sd_cwt(&Toy, &wire(&protected.to_vec().unwrap()), None, limits),
         Err(Error::LimitExceeded { .. })
     ));
+}
+
+#[test]
+fn disclosure_allows_an_empty_container_at_the_depth_limit() {
+    let limits = ProcessingLimits {
+        max_depth: 1,
+        ..Default::default()
+    };
+    let empty = Disclosure::element([1; 16], Value::Array(vec![])).unwrap();
+    Disclosure::from_encoded_with_limits(empty.encoded(), limits).unwrap();
+    let nested = Disclosure::element([1; 16], Value::Array(vec![Value::Null])).unwrap();
+    assert!(Disclosure::from_encoded_with_limits(nested.encoded(), limits).is_err());
 }
 
 #[test]

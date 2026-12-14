@@ -224,7 +224,7 @@ impl<'a> Parser<'a> {
                 Kind::Array
             }
             5 => {
-                self.scan_map_entries(head.argument, depth)?;
+                self.scan_map_entries(head.argument, depth, self.reject_duplicate_keys)?;
                 Kind::Map
             }
             6 => {
@@ -236,13 +236,11 @@ impl<'a> Parser<'a> {
             }
             7 => match head.additional {
                 0..=23 => Kind::Simple(head.additional),
-                24 => Kind::Simple(
-                    u8::try_from(
-                        head.argument
-                            .ok_or_else(|| self.err("simple value missing"))?,
-                    )
-                    .map_err(|_| self.err("simple value out of range"))?,
-                ),
+                // RFC 8949 §3.3 forbids 0xf8 followed by a byte below 0x20.
+                24 => match head.argument {
+                    Some(value @ 32..=255) => Kind::Simple(value as u8),
+                    _ => return Err(self.err("invalid two-byte CBOR simple value")),
+                },
                 25..=27 => Kind::Float,
                 _ => return Err(self.err("invalid CBOR simple or floating-point value")),
             },
@@ -284,7 +282,12 @@ impl<'a> Parser<'a> {
         Ok(count)
     }
 
-    fn scan_map_entries(&mut self, argument: Option<u64>, depth: usize) -> Result<(), Error> {
+    fn scan_map_entries(
+        &mut self,
+        argument: Option<u64>,
+        depth: usize,
+        check_keys: bool,
+    ) -> Result<(), Error> {
         let pairs = match argument {
             Some(length) => Some(self.length(length)?),
             None => None,
@@ -292,7 +295,7 @@ impl<'a> Parser<'a> {
         let mut inline_keys = [&[][..]; INLINE_MAP_KEYS];
         let mut inline_len = 0usize;
         let mut heap_keys: Option<HashSet<Cow<'a, [u8]>>> =
-            if self.reject_duplicate_keys && pairs.is_some_and(|p| p > INLINE_MAP_KEYS) {
+            if check_keys && pairs.is_some_and(|p| p > INLINE_MAP_KEYS) {
                 Some(HashSet::with_capacity(pairs.unwrap_or(0).min(4096)))
             } else {
                 None
@@ -308,7 +311,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let key = self.scan(depth + 1)?;
-            if self.reject_duplicate_keys {
+            if check_keys {
                 let canonical = self.canonical_key(&key)?;
                 if let Some(set) = &mut heap_keys {
                     if !set.insert(canonical) {
@@ -546,16 +549,27 @@ pub(crate) fn from_slice_with_limits<'de, T: Deserialize<'de>>(
     data: &'de [u8],
     limits: CborLimits,
 ) -> Result<T, Error> {
-    let mut de = cbor2::de::Deserializer::from_slice_with_recursion_limit(data, limits.max_depth);
+    // The strict pass starts at depth zero. cbor2 also consumes a recursion
+    // slot for an empty container at the last permitted depth.
+    let mut de = cbor2::de::Deserializer::from_slice_with_recursion_limit(
+        data,
+        limits.max_depth.saturating_add(1),
+    );
     Ok(T::deserialize(&mut de)?)
 }
 
+/// Checks wire limits and nested keys. The caller checks top-level label
+/// uniqueness while building the COSE map.
 pub(crate) fn validate_map_with_limits(data: &[u8], limits: CborLimits) -> Result<(), Error> {
-    let (span, _) = root(data, limits)?;
-    if span.kind != Kind::Map {
+    let mut parser = Parser::new(data, limits, true);
+    let head = parser.read_head(0)?;
+    if head.major != 5 {
+        parser.scan_after_head(head, 0)?;
+        parser.finish()?;
         return Err(Error::UnexpectedType("expected a CBOR map".into()));
     }
-    Ok(())
+    parser.scan_map_entries(head.argument, 0, false)?;
+    parser.finish()
 }
 
 pub(crate) fn validate_array(data: &[u8]) -> Result<(), Error> {

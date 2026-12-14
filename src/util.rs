@@ -6,6 +6,12 @@ use crate::{
     EncryptionContext, Error, Header, Label,
 };
 
+#[cfg(test)]
+pub(crate) fn assert_wire_array<T: cbor2::Cbor>(tag: Option<u64>) {
+    assert_eq!(T::TAG, tag);
+    assert!(T::ARRAY);
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum OperationState<Inputs = ()> {
     #[default]

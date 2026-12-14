@@ -139,46 +139,14 @@ impl CoseMap {
 
     /// Decodes a `CoseMap` from CBOR bytes under explicit parser limits.
     pub(crate) fn from_slice_with_limits(data: &[u8], limits: CborLimits) -> Result<Self, Error> {
-        if limits.require_definite {
-            crate::strict::validate_map_with_limits(data, limits)?;
-            let mut de =
-                cbor2::de::Deserializer::from_slice_with_recursion_limit(data, limits.max_depth);
-            return Self::deserialize_checked(&mut de).map_err(Into::into);
-        }
-
-        let Some(&first) = data.first() else {
-            return Err(Error::Cbor("unexpected end of CBOR at byte 0".into()));
-        };
-        if (first >> 5) != 5 {
-            crate::strict::validate_with_limits(data, limits)?;
-            return Err(Error::UnexpectedType("expected a CBOR map".into()));
-        }
-
-        let mut de =
-            cbor2::de::Deserializer::from_slice_with_recursion_limit(data, limits.max_depth);
-        let mut limit_err: Option<Error> = None;
-        let map = match de.deserialize_map(SinglePassMapVisitor {
-            max_items: limits.max_items,
-            limit_err: &mut limit_err,
-        }) {
-            Ok(map) => map,
-            Err(err) => {
-                if let Some(limit_err) = limit_err {
-                    return Err(limit_err);
-                }
-                if matches!(err, cbor2::de::Error::RecursionLimitExceeded) {
-                    return Err(Error::limit("CBOR nesting", limits.max_depth));
-                }
-                return Err(err.into());
-            }
-        };
-        if de.offset() != data.len() {
-            return Err(Error::Cbor(format!(
-                "trailing CBOR data at byte {}",
-                de.offset()
-            )));
-        }
-        Ok(map)
+        // Count wire items before allocating Values. Decoding can fold a
+        // chunked string or a tagged integer into a single scalar.
+        crate::strict::validate_map_with_limits(data, limits)?;
+        let mut de = cbor2::de::Deserializer::from_slice_with_recursion_limit(
+            data,
+            limits.max_depth.saturating_add(1),
+        );
+        Self::deserialize_with_labels(&mut de, std::convert::identity).map_err(Into::into)
     }
 
     /// Decodes a `CoseMap` directly from a dynamic [`Value`] without CBOR re-encoding.
@@ -186,11 +154,16 @@ impl CoseMap {
         let Value::Map(entries) = value else {
             return Err(Error::UnexpectedType("expected a CBOR map".into()));
         };
+        let limits = CborLimits::default();
+        let mut count = 1 + entries.len(); // The map and its scalar labels.
+        if entries.len() > limits.max_items / 2 {
+            return Err(Error::limit("CBOR item", limits.max_items));
+        }
         let mut items = Vec::with_capacity(entries.len());
         let mut strictly_increasing = true;
         for (k, v) in entries {
             let key = label_from_cbor_value(k)?;
-            count_and_validate_value(v, &mut 0, usize::MAX)?;
+            count_and_validate_value(v, &mut count, 1, limits)?;
             if items.last().is_some_and(|(prev, _)| prev >= &key) {
                 strictly_increasing = false;
             }
@@ -328,73 +301,32 @@ fn build_unique_map(
     Ok(CoseMap(BTreeMap::from_iter(entries)))
 }
 
-struct SinglePassMapVisitor<'a> {
-    max_items: usize,
-    limit_err: &'a mut Option<Error>,
-}
-
-impl<'de> Visitor<'de> for SinglePassMapVisitor<'_> {
-    type Value = CoseMap;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a COSE map keyed by integers or text strings")
-    }
-
-    fn visit_map<A>(self, mut access: A) -> Result<CoseMap, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        let mut items = 1usize;
-        if items > self.max_items {
-            *self.limit_err = Some(Error::limit("CBOR item", self.max_items));
-            return Err(serde::de::Error::custom("CBOR item limit exceeded"));
-        }
-        let mut entries = Vec::with_capacity(access.size_hint().unwrap_or(0).min(1024));
-        let mut strictly_increasing = true;
-        while let Some((key, value)) = access.next_entry::<Label, Value>()? {
-            items = items.saturating_add(1);
-            if let Err(err) = count_and_validate_value(&value, &mut items, self.max_items) {
-                if matches!(err, Error::LimitExceeded { .. }) {
-                    *self.limit_err = Some(err);
-                    return Err(serde::de::Error::custom("CBOR item limit exceeded"));
-                }
-                return Err(serde::de::Error::custom(err));
-            }
-            if let Some((prev, _)) = entries.last() {
-                if prev >= &key {
-                    strictly_increasing = false;
-                }
-            }
-            entries.push((key, value));
-        }
-        build_unique_map(entries, strictly_increasing).map_err(serde::de::Error::custom)
-    }
-}
-
 fn count_and_validate_value(
     value: &Value,
     items: &mut usize,
-    max_items: usize,
+    depth: usize,
+    limits: CborLimits,
 ) -> Result<(), Error> {
-    *items = items
-        .checked_add(1)
-        .ok_or_else(|| Error::Cbor("CBOR item count overflow".into()))?;
-    if *items > max_items {
-        return Err(Error::limit("CBOR item", max_items));
+    if depth > limits.max_depth {
+        return Err(Error::limit("CBOR nesting", limits.max_depth));
+    }
+    *items += 1;
+    if *items > limits.max_items {
+        return Err(Error::limit("CBOR item", limits.max_items));
     }
     match value {
         Value::Array(elems) => {
             for elem in elems {
-                count_and_validate_value(elem, items, max_items)?;
+                count_and_validate_value(elem, items, depth + 1, limits)?;
             }
         }
-        Value::Tag(_, inner) => count_and_validate_value(inner, items, max_items)?,
+        Value::Tag(_, inner) => count_and_validate_value(inner, items, depth + 1, limits)?,
         Value::Map(entries) => {
-            validate_value_map_entries(entries)?;
             for (k, v) in entries {
-                count_and_validate_value(k, items, max_items)?;
-                count_and_validate_value(v, items, max_items)?;
+                count_and_validate_value(k, items, depth + 1, limits)?;
+                count_and_validate_value(v, items, depth + 1, limits)?;
             }
+            validate_value_map_entries(entries)?;
         }
         _ => {}
     }

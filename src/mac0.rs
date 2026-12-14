@@ -161,7 +161,6 @@ mod tests {
 
     #[test]
     fn wire_metadata_declares_tagged_array_shape() {
-        assert_eq!(Mac0Wire::TAG, Some(iana::CBORTagCOSEMac0));
-        const { assert!(Mac0Wire::ARRAY) };
+        util::assert_wire_array::<Mac0Wire>(Some(iana::CBORTagCOSEMac0));
     }
 }

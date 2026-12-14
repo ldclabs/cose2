@@ -179,7 +179,6 @@ mod tests {
 
     #[test]
     fn wire_metadata_declares_tagged_array_shape() {
-        assert_eq!(Sign1Wire::TAG, Some(iana::CBORTagCOSESign1));
-        const { assert!(Sign1Wire::ARRAY) };
+        util::assert_wire_array::<Sign1Wire>(Some(iana::CBORTagCOSESign1));
     }
 }

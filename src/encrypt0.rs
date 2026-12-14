@@ -535,7 +535,6 @@ mod tests {
 
     #[test]
     fn wire_metadata_declares_tagged_array_shape() {
-        assert_eq!(Encrypt0Wire::TAG, Some(iana::CBORTagCOSEEncrypt0));
-        const { assert!(Encrypt0Wire::ARRAY) };
+        util::assert_wire_array::<Encrypt0Wire>(Some(iana::CBORTagCOSEEncrypt0));
     }
 }

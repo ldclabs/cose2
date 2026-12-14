@@ -595,9 +595,7 @@ mod tests {
 
     #[test]
     fn wire_metadata_declares_tagged_array_shape() {
-        assert_eq!(SignatureWire::TAG, None);
-        const { assert!(SignatureWire::ARRAY) };
-        assert_eq!(SignWire::TAG, Some(iana::CBORTagCOSESign));
-        const { assert!(SignWire::ARRAY) };
+        util::assert_wire_array::<SignatureWire>(None);
+        util::assert_wire_array::<SignWire>(Some(iana::CBORTagCOSESign));
     }
 }

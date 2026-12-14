@@ -511,6 +511,39 @@ fn sign1_decode_limits_cover_the_whole_message_and_headers_can_be_rechecked() {
 }
 
 #[test]
+fn sign1_counts_protected_string_chunks_against_the_remaining_budget() {
+    // Five outer items and four inside the protected map {4: (_ h'01')}.
+    let wire = [0x84, 0x46, 0xa1, 4, 0x5f, 0x41, 1, 0xff, 0xa0, 0x40, 0x40];
+    let mut limits = CborLimits {
+        max_items: 9,
+        ..Default::default()
+    };
+    Sign1Message::from_slice_with_limits(&wire, limits).unwrap();
+    limits.max_items -= 1;
+    assert!(matches!(
+        Sign1Message::from_slice_with_limits(&wire, limits),
+        Err(Error::LimitExceeded { .. })
+    ));
+}
+
+#[test]
+fn sign1_allows_empty_containers_at_the_depth_boundary() {
+    let wire = [0x84, 0x40, 0xa0, 0x40, 0x40];
+    let limits = CborLimits {
+        max_depth: 1,
+        ..Default::default()
+    };
+    cose2::validate_cbor(&wire, limits).unwrap();
+    Sign1Message::from_slice_with_limits(&wire, limits).unwrap();
+    // A nonempty unprotected map has children at depth two.
+    let deeper = [0x84, 0x40, 0xa1, 1, 0x26, 0x40, 0x40];
+    assert!(matches!(
+        Sign1Message::from_slice_with_limits(&deeper, limits),
+        Err(Error::LimitExceeded { .. })
+    ));
+}
+
+#[test]
 fn limits_propagate_to_embedded_protected_headers_and_high_depths() {
     // [h'bf0126ff', {}, h'00', h''] — indefinite-length protected header map
     let indefinite_protected = [0x84, 0x44, 0xbf, 0x01, 0x26, 0xff, 0xa0, 0x41, 0x00, 0x40];

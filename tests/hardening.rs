@@ -9,6 +9,51 @@ use cose2::{
 };
 
 #[test]
+fn strict_validation_rejects_malformed_two_byte_simple_values() {
+    let limits = cose2::CborLimits::default();
+    for byte in 0..32 {
+        assert!(cose2::validate_cbor(&[0xf8, byte], limits).is_err());
+    }
+    cose2::validate_cbor(&[0xf8, 32], limits).unwrap();
+    cose2::validate_cbor(&[0xf6], limits).unwrap();
+    // Even an ignored key-set member must be well-formed CBOR.
+    assert!(KeySet::from_slice(&[0x82, 0xa1, 1, 4, 0xf8, 22]).is_err());
+}
+
+#[test]
+fn key_value_import_respects_the_same_limits_as_wire_import() {
+    let limits = cose2::CborLimits::default();
+    let key = |value| Value::Map(vec![(1.into(), 4.into()), (100.into(), value)]);
+    let mut nested = Value::Null;
+    for _ in 1..limits.max_depth {
+        nested = Value::Array(vec![nested]);
+    }
+    Key::try_from(key(nested.clone())).unwrap();
+    let too_deep = key(Value::Array(vec![nested]));
+    let too_many = key(Value::Array(vec![Value::Null; limits.max_items - 4]));
+    for value in [too_deep, too_many] {
+        assert!(Key::from_slice(&cbor2::to_vec(&value).unwrap()).is_err());
+        assert!(Key::try_from(value).is_err());
+    }
+}
+
+#[test]
+fn critical_labels_must_be_unique_and_present() {
+    let mut header = Header::new();
+    let mut labels: Vec<_> = (0..64).map(|i| format!("extension-{i}")).collect();
+    for label in &labels {
+        header.insert(label.as_str(), true);
+    }
+    header.set_crit(labels.clone());
+    Header::from_slice(&header.to_vec().unwrap()).unwrap();
+    labels.push(labels[0].clone());
+    header.set_crit(labels);
+    assert!(header.to_vec().is_err());
+    header.set_crit(["missing"]);
+    assert!(header.to_vec().is_err());
+}
+
+#[test]
 fn message_decoder_enforces_wire_types_and_semantic_tags() {
     let array_as_payload = cbor2::to_vec(&Value::Array(vec![
         Value::Bytes(vec![]),
