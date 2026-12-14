@@ -72,7 +72,20 @@ impl Header {
 
     /// Decodes a header map from CBOR bytes.
     pub fn from_slice(data: &[u8]) -> Result<Self, Error> {
-        let header = Header(CoseMap::from_slice(data)?);
+        Self::from_slice_with_limits(data, crate::CborLimits::default())
+    }
+
+    pub(crate) fn from_slice_with_limits(
+        data: &[u8],
+        limits: crate::CborLimits,
+    ) -> Result<Self, Error> {
+        let header = Header(CoseMap::from_slice_with_limits(data, limits)?);
+        header.validate_common()?;
+        Ok(header)
+    }
+
+    pub(crate) fn from_value(value: &Value) -> Result<Self, Error> {
+        let header = Header(CoseMap::from_value(value)?);
         header.validate_common()?;
         Ok(header)
     }
@@ -81,6 +94,11 @@ impl Header {
     pub fn to_vec(&self) -> Result<Vec<u8>, Error> {
         self.validate_common()?;
         self.0.to_vec()
+    }
+
+    /// Writes canonical CBOR bytes assuming `validate_common` already succeeded.
+    pub(crate) fn write_canonical_unchecked(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        self.0.write_canonical_to(out)
     }
 
     /// Returns a reference to the underlying map.
@@ -185,26 +203,10 @@ impl Header {
     }
 
     fn content_type_at(&self, label: i64, name: &str) -> Result<Option<ContentType>, Error> {
-        match self.0.get(label) {
-            None => Ok(None),
-            Some(Value::Integer(value)) => u16::try_from(*value)
-                .map(ContentType::Uint)
-                .map(Some)
-                .map_err(|_| {
-                    Error::UnexpectedType(format!(
-                        "{name} integer must be an unsigned 16-bit CoAP Content-Format"
-                    ))
-                }),
-            Some(Value::Text(value)) if valid_content_type_text(value) => {
-                Ok(Some(ContentType::Text(value.clone())))
-            }
-            Some(Value::Text(_)) => Err(Error::UnexpectedType(format!(
-                "{name} must contain a valid media type and parameters without surrounding whitespace"
-            ))),
-            Some(_) => Err(Error::UnexpectedType(format!(
-                "{name} must be an unsigned integer or text string"
-            ))),
-        }
+        self.0
+            .get(label)
+            .map(|value| validate_content_type_value(value, name))
+            .transpose()
     }
 
     fn set_content_type_at(
@@ -245,7 +247,18 @@ impl Header {
 
     /// Returns the critical protected header labels (`crit`, label 2), if present.
     pub fn crit(&self) -> Result<Option<Vec<Label>>, Error> {
-        labels_from_value(self.0.get(iana::HeaderParameterCrit))
+        let Some(values) = self
+            .0
+            .get_array(iana::HeaderParameterCrit)
+            .map_err(|_| Error::UnexpectedType("crit must be an array of labels".into()))?
+        else {
+            return Ok(None);
+        };
+        values
+            .iter()
+            .map(crate::map::label_from_cbor_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
     }
 
     /// Sets the critical protected header labels (`crit`, label 2).
@@ -328,38 +341,97 @@ impl Header {
         Ok(())
     }
 
-    fn validate_common(&self) -> Result<(), Error> {
-        let _ = self.alg()?;
-        let _ = self.content_type()?;
-        let _ = self.kid()?;
-        let iv = self.iv()?;
-        let partial_iv = self.partial_iv()?;
-        if iv.is_some() && partial_iv.is_some() {
+    pub(crate) fn validate_common(&self) -> Result<(), Error> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let mut has_iv = false;
+        let mut has_partial_iv = false;
+        for (label, value) in self.0.range(
+            Label::Int(iana::HeaderParameterAlg)..=Label::Int(iana::HeaderParameterPartialIV),
+        ) {
+            let Label::Int(id) = label else {
+                unreachable!()
+            };
+            match *id {
+                iana::HeaderParameterAlg => {
+                    crate::map::label_from_cbor_value(value).map_err(|_| {
+                        Error::UnexpectedType("expected an integer or text string".into())
+                    })?;
+                }
+                iana::HeaderParameterCrit => {
+                    let Value::Array(values) = value else {
+                        return Err(Error::UnexpectedType(
+                            "crit must be an array of labels".into(),
+                        ));
+                    };
+                    if values.is_empty() {
+                        return Err(Error::Custom(
+                            "crit header parameter must not be empty".into(),
+                        ));
+                    }
+                    for (idx, item) in values.iter().enumerate() {
+                        let crit_label = crate::map::label_from_cbor_value(item)?;
+                        for prev in &values[..idx] {
+                            if crate::map::label_from_cbor_value(prev)? == crit_label {
+                                return Err(Error::Custom(format!(
+                                    "crit contains duplicate header label {crit_label}"
+                                )));
+                            }
+                        }
+                        if !self.0.contains_label(&crit_label) {
+                            return Err(Error::Custom(format!(
+                                "crit references absent protected header label {crit_label}"
+                            )));
+                        }
+                    }
+                }
+                iana::HeaderParameterContentType => {
+                    validate_content_type_value(value, "content type")?;
+                }
+                iana::HeaderParameterKid => {
+                    if !matches!(value, Value::Bytes(_)) {
+                        return Err(Error::UnexpectedType("expected a byte string".into()));
+                    }
+                }
+                iana::HeaderParameterIV => {
+                    if !matches!(value, Value::Bytes(_)) {
+                        return Err(Error::UnexpectedType("expected a byte string".into()));
+                    }
+                    has_iv = true;
+                }
+                iana::HeaderParameterPartialIV => {
+                    if !matches!(value, Value::Bytes(_)) {
+                        return Err(Error::UnexpectedType("expected a byte string".into()));
+                    }
+                    has_partial_iv = true;
+                }
+                _ => {}
+            }
+        }
+        if has_iv && has_partial_iv {
             return Err(Error::Custom(
                 "IV and Partial IV must not both be present in one header bucket".into(),
             ));
         }
-        if let Some(crit) = self.crit()? {
-            if crit.is_empty() {
-                return Err(Error::Custom(
-                    "crit header parameter must not be empty".into(),
-                ));
-            }
-            let mut unique = std::collections::HashSet::with_capacity(crit.len());
-            for label in crit {
-                if !unique.insert(label.clone()) {
-                    return Err(Error::Custom(format!(
-                        "crit contains duplicate header label {label}"
-                    )));
-                }
-                if !self.contains_key(label.clone()) {
-                    return Err(Error::Custom(format!(
-                        "crit references absent protected header label {label}"
-                    )));
-                }
-            }
-        }
         Ok(())
+    }
+}
+
+fn validate_content_type_value(value: &Value, name: &str) -> Result<ContentType, Error> {
+    match value {
+        Value::Integer(v) => u16::try_from(*v).map(ContentType::Uint).map_err(|_| {
+            Error::UnexpectedType(format!(
+                "{name} integer must be an unsigned 16-bit CoAP Content-Format"
+            ))
+        }),
+        Value::Text(v) if valid_content_type_text(v) => Ok(ContentType::Text(v.clone())),
+        Value::Text(_) => Err(Error::UnexpectedType(format!(
+            "{name} must contain a valid media type and parameters without surrounding whitespace"
+        ))),
+        _ => Err(Error::UnexpectedType(format!(
+            "{name} must be an unsigned integer or text string"
+        ))),
     }
 }
 
@@ -430,13 +502,9 @@ fn is_media_type_token(value: &str) -> bool {
             .as_bytes()
             .first()
             .is_some_and(u8::is_ascii_alphanumeric)
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
-                )
-        })
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
 }
 
 /// Returns `true` when `label` is a common header parameter this crate models
@@ -535,14 +603,30 @@ pub(crate) fn encode_protected(header: &Header) -> Result<Vec<u8>, Error> {
     }
 }
 
+/// Encodes an already-validated `protected` header without re-running `validate_common`.
+pub(crate) fn encode_protected_unchecked(header: &Header) -> Result<Vec<u8>, Error> {
+    if header.is_empty() {
+        Ok(Vec::new())
+    } else {
+        header.0.to_vec()
+    }
+}
+
 /// Decodes the `protected` byte string of a COSE message into a [`Header`].
 ///
 /// A zero-length byte string decodes to an empty header.
 pub(crate) fn decode_protected(data: &[u8]) -> Result<Header, Error> {
+    decode_protected_with_limits(data, crate::CborLimits::default())
+}
+
+pub(crate) fn decode_protected_with_limits(
+    data: &[u8],
+    limits: crate::CborLimits,
+) -> Result<Header, Error> {
     if data.is_empty() {
         Ok(Header::new())
     } else {
-        Header::from_slice(data)
+        Header::from_slice_with_limits(data, limits)
     }
 }
 
@@ -558,22 +642,23 @@ pub(crate) fn validate_header_buckets(
         ));
     }
     unprotected.validate_common()?;
-    for (label, _) in protected.iter() {
-        if unprotected.contains_key(label.clone()) {
-            return Err(Error::Custom(format!(
-                "header label {label} appears in both protected and unprotected buckets"
-            )));
+    if !protected.is_empty() && !unprotected.is_empty() {
+        for (label, _) in protected.iter() {
+            if unprotected.0.contains_label(label) {
+                return Err(Error::Custom(format!(
+                    "header label {label} appears in both protected and unprotected buckets"
+                )));
+            }
         }
-    }
-
-    let has_iv = protected.contains_key(iana::HeaderParameterIV)
-        || unprotected.contains_key(iana::HeaderParameterIV);
-    let has_partial_iv = protected.contains_key(iana::HeaderParameterPartialIV)
-        || unprotected.contains_key(iana::HeaderParameterPartialIV);
-    if has_iv && has_partial_iv {
-        return Err(Error::Custom(
-            "IV and Partial IV must not both be present in one security layer".into(),
-        ));
+        let has_iv = protected.contains_key(iana::HeaderParameterIV)
+            || unprotected.contains_key(iana::HeaderParameterIV);
+        let has_partial_iv = protected.contains_key(iana::HeaderParameterPartialIV)
+            || unprotected.contains_key(iana::HeaderParameterPartialIV);
+        if has_iv && has_partial_iv {
+            return Err(Error::Custom(
+                "IV and Partial IV must not both be present in one security layer".into(),
+            ));
+        }
     }
 
     Ok(())
@@ -588,7 +673,7 @@ pub(crate) fn validate_layer(
     protected_raw: &[u8],
 ) -> Result<(), Error> {
     validate_header_buckets(protected, unprotected)?;
-    validate_protected_state(protected, protected_raw)
+    validate_protected_state_unchecked(protected, protected_raw)
 }
 
 /// Ensures that a public protected-header view still denotes the exact raw
@@ -597,46 +682,41 @@ pub(crate) fn validate_protected_state(
     protected: &Header,
     protected_raw: &[u8],
 ) -> Result<(), Error> {
-    let current = encode_protected(protected)?;
+    protected.validate_common()?;
+    validate_protected_state_unchecked(protected, protected_raw)
+}
+
+pub(crate) fn encode_protected_or_raw<'a>(
+    protected: &Header,
+    protected_raw: Option<&'a [u8]>,
+) -> Result<std::borrow::Cow<'a, [u8]>, Error> {
+    match protected_raw {
+        Some(raw) => {
+            validate_protected_state(protected, raw)?;
+            Ok(std::borrow::Cow::Borrowed(raw))
+        }
+        None => encode_protected(protected).map(std::borrow::Cow::Owned),
+    }
+}
+
+fn validate_protected_state_unchecked(
+    protected: &Header,
+    protected_raw: &[u8],
+) -> Result<(), Error> {
+    if protected.is_empty() && protected_raw.is_empty() {
+        return Ok(());
+    }
+    let current = encode_protected_unchecked(protected)?;
     if current == protected_raw {
         return Ok(());
     }
     // Decoded messages may retain non-preferred encodings. Compare their
     // meaning without replacing the bytes used by the cryptographic operation.
     let decoded = decode_protected(protected_raw)?;
-    if encode_protected(&decoded)? != current {
+    if encode_protected_unchecked(&decoded)? != current {
         return Err(Error::InvalidState(
             "protected header changed after its authenticated bytes were prepared".into(),
         ));
     }
     Ok(())
-}
-
-fn labels_from_value(value: Option<&Value>) -> Result<Option<Vec<Label>>, Error> {
-    let Some(Value::Array(values)) = value else {
-        return match value {
-            None => Ok(None),
-            Some(_) => Err(Error::UnexpectedType(
-                "crit must be an array of labels".into(),
-            )),
-        };
-    };
-
-    let mut labels = Vec::with_capacity(values.len());
-    for value in values {
-        labels.push(label_from_value(value)?);
-    }
-    Ok(Some(labels))
-}
-
-fn label_from_value(value: &Value) -> Result<Label, Error> {
-    match value {
-        Value::Integer(i) => i64::try_from(*i)
-            .map(Label::Int)
-            .map_err(|_| Error::UnexpectedType("integer label out of range".into())),
-        Value::Text(s) => Ok(Label::Text(s.clone())),
-        _ => Err(Error::UnexpectedType(
-            "expected an integer or text string label".into(),
-        )),
-    }
 }

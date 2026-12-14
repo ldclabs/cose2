@@ -3,14 +3,14 @@
 use cbor2::Cbor;
 
 use crate::{
-    header::{decode_protected, encode_protected, validate_header_buckets, validate_layer},
-    iana, tag, util, Error, Header, Label, Signer, Verifier,
+    header::{
+        decode_protected, encode_protected_unchecked, validate_header_buckets, validate_layer,
+    },
+    iana,
+    map::write_head,
+    tag, util, Error, Header, Label, Signer, Verifier,
 };
 
-/// The on-the-wire COSE_Signature array: `[protected, unprotected, signature]`.
-// Private wire types are decoded only after `tag::message_body` validates
-// their exact field kinds and rejects duplicate map keys. Decode byte strings
-// directly into their final buffers and header maps without a second pass.
 #[derive(Clone, Debug, PartialEq, Cbor)]
 #[cbor(array)]
 struct SignatureWire {
@@ -22,7 +22,6 @@ struct SignatureWire {
     signature: Vec<u8>,
 }
 
-/// The on-the-wire COSE_Sign array: `[protected, unprotected, payload, signatures]`.
 #[derive(Clone, Debug, PartialEq, Cbor)]
 #[cbor(tag = 98, array)]
 struct SignWire {
@@ -33,33 +32,6 @@ struct SignWire {
     #[serde(with = "serde_bytes")]
     payload: Option<Vec<u8>>,
     signatures: Vec<SignatureWire>,
-}
-
-/// Borrowed encode-only view of a COSE_Signature, sharing its buffers.
-struct SignatureRef<'a>(&'a Signature);
-
-impl serde::Serialize for SignatureRef<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        (
-            serde_bytes::Bytes::new(&self.0.protected_raw),
-            &self.0.unprotected,
-            serde_bytes::Bytes::new(&self.0.signature),
-        )
-            .serialize(serializer)
-    }
-}
-
-struct SignaturesRef<'a>(&'a [Signature]);
-
-impl serde::Serialize for SignaturesRef<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
-        for signature in self.0 {
-            sequence.serialize_element(&SignatureRef(signature))?;
-        }
-        sequence.end()
-    }
 }
 
 /// A COSE_Signature inside a [`SignMessage`].
@@ -92,13 +64,8 @@ impl Signature {
         signature
     }
 
-    /// Returns the signature's `kid`, read from the protected header first and
-    /// then the unprotected header (RFC 9052 §3).
     fn kid(&self) -> Result<Option<&[u8]>, Error> {
-        match self.protected.kid()? {
-            Some(kid) => Ok(Some(kid)),
-            None => self.unprotected.kid(),
-        }
+        util::header_bytes(&self.protected, &self.unprotected, iana::HeaderParameterKid)
     }
 
     /// Returns the raw signature bytes.
@@ -111,16 +78,23 @@ impl Signature {
         &self.protected_raw
     }
 
-    fn validate_complete(&self) -> Result<(), Error> {
+    fn validate_complete(&self, recheck_headers: bool) -> Result<(), Error> {
         self.state.require_complete("COSE_Signature is unsigned")?;
-        validate_layer(&self.protected, &self.unprotected, &self.protected_raw)
+        if recheck_headers {
+            validate_layer(&self.protected, &self.unprotected, &self.protected_raw)?;
+        }
+        Ok(())
+    }
+
+    fn write_canonical_to(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        write_head(out, 4, 3);
+        util::write_bstr(out, &self.protected_raw);
+        self.unprotected.write_canonical_unchecked(out)?;
+        util::write_bstr(out, &self.signature);
+        Ok(())
     }
 
     /// Stores externally produced signature bytes on this signature.
-    ///
-    /// If no protected bytes were prepared yet, this method serializes the
-    /// current protected header canonically, which is valid for newly built
-    /// signatures.
     pub fn set_signature(&mut self, signature: impl Into<Vec<u8>>) -> Result<(), Error> {
         util::sync_protected_raw(
             &self.protected,
@@ -197,34 +171,19 @@ impl SignMessage {
     }
 
     /// Encodes the `Sig_structure` to be signed by one signer (RFC 9052 §4.4).
-    ///
-    /// This is the low-level helper for external or async signing code. New
-    /// messages should usually call [`prepare_signatures`](Self::prepare_signatures)
-    /// or [`prepare_detached_signatures`](Self::prepare_detached_signatures) so
-    /// the body and per-signature protected bytes stored in the message match
-    /// the bytes being signed.
     pub fn to_be_signed(
         body_protected: &[u8],
         sign_protected: &[u8],
         external_aad: &[u8],
         payload: &[u8],
     ) -> Result<Vec<u8>, Error> {
-        util::encode_structure(&(
+        util::encode_structure(
             "Signature",
-            serde_bytes::Bytes::new(body_protected),
-            serde_bytes::Bytes::new(sign_protected),
-            serde_bytes::Bytes::new(external_aad),
-            serde_bytes::Bytes::new(payload),
-        ))
+            &[body_protected, sign_protected, external_aad, payload],
+        )
     }
 
     /// Prepares this embedded-payload message for external signatures.
-    ///
-    /// `signatures` provides the per-signature protected and unprotected header
-    /// buckets. The returned vector has the same order and contains the
-    /// `Sig_structure` bytes each external signer must sign. After async or
-    /// remote signers return signature bytes, call
-    /// [`set_signatures`](Self::set_signatures) and then [`to_vec`](Self::to_vec).
     pub fn prepare_signatures(
         &mut self,
         signatures: Vec<Signature>,
@@ -234,9 +193,6 @@ impl SignMessage {
     }
 
     /// Prepares this detached-payload message for external signatures.
-    ///
-    /// The message's on-the-wire payload is set to `nil`; `detached_payload` is
-    /// used only in each `Sig_structure`.
     pub fn prepare_detached_signatures(
         &mut self,
         signatures: Vec<Signature>,
@@ -293,23 +249,17 @@ impl SignMessage {
             ));
         }
         validate_header_buckets(&self.protected, &self.unprotected)?;
-        let protected_raw = encode_protected(&self.protected)?;
+        let protected_raw = encode_protected_unchecked(&self.protected)?;
         for signature in signatures {
             validate_header_buckets(&signature.protected, &signature.unprotected)?;
-            let sign_protected_raw = encode_protected(&signature.protected)?;
-            signature.protected_raw = sign_protected_raw;
+            signature.protected_raw = encode_protected_unchecked(&signature.protected)?;
             signature.state = util::OperationState::Prepared;
             signature.signature.clear();
         }
-
         Ok(protected_raw)
     }
 
     /// Stores externally produced signature bytes on this message.
-    ///
-    /// The number and order must match the signatures passed to
-    /// [`prepare_signatures`](Self::prepare_signatures) or
-    /// [`prepare_detached_signatures`](Self::prepare_detached_signatures).
     pub fn set_signatures<I, S>(&mut self, signatures: I) -> Result<(), Error>
     where
         I: IntoIterator<Item = S>,
@@ -331,7 +281,6 @@ impl SignMessage {
                 signatures.len()
             )));
         }
-        // Check every slot before replacing any signature in the batch.
         let raw_updates = self
             .signatures
             .iter()
@@ -372,9 +321,6 @@ impl SignMessage {
     }
 
     /// Signs a detached payload with each signer.
-    ///
-    /// The message's on-the-wire payload is set to `nil`; `detached_payload`
-    /// is used only in each `Sig_structure`.
     pub fn sign_detached(
         &mut self,
         signers: &[&dyn Signer],
@@ -424,7 +370,7 @@ impl SignMessage {
         external_aad: Option<&[u8]>,
     ) -> Result<Vec<u8>, Error> {
         self.sign(signers, external_aad)?;
-        self.to_vec()
+        self.encode(tag::SIGN_PREFIX, false)
     }
 
     /// Signs a detached payload and encodes the message to tagged COSE_Sign bytes.
@@ -435,46 +381,40 @@ impl SignMessage {
         external_aad: Option<&[u8]>,
     ) -> Result<Vec<u8>, Error> {
         self.sign_detached(signers, detached_payload, external_aad)?;
-        self.to_vec()
+        self.encode(tag::SIGN_PREFIX, false)
     }
 
-    /// Encodes a signed message to tagged COSE_Sign bytes.
-    pub fn to_vec(&self) -> Result<Vec<u8>, Error> {
-        self.encode(tag::SIGN_PREFIX)
-    }
+    util::impl_cose_encoding_methods!(
+        iana::CBORTagCOSESign,
+        tag::SIGN_PREFIX,
+        tag::CWT_SIGN_PREFIX
+    );
 
-    /// Encodes this tagged COSE_Sign as a CWT (`61(98(...))`).
-    pub fn to_cwt_vec(&self) -> Result<Vec<u8>, Error> {
-        self.encode(tag::CWT_SIGN_PREFIX)
-    }
-
-    /// Encodes a signed message to canonical COSE_Sign bytes without the CBOR tag.
-    pub fn to_untagged_vec(&self) -> Result<Vec<u8>, Error> {
-        self.encode(&[])
-    }
-
-    /// Serializes the wire array borrowing this message's buffers.
-    fn encode(&self, prefix: &[u8]) -> Result<Vec<u8>, Error> {
+    fn encode(&self, prefix: &[u8], recheck: bool) -> Result<Vec<u8>, Error> {
         self.state
             .require_complete("SignMessage must be signed before encoding")?;
         if self.signatures.is_empty() {
             return Err(Error::Custom("SignMessage has no signatures".into()));
         }
-        validate_layer(&self.protected, &self.unprotected, &self.protected_raw)?;
-        for sig in &self.signatures {
-            sig.validate_complete()?;
+        if recheck {
+            validate_layer(&self.protected, &self.unprotected, &self.protected_raw)?;
         }
-        let unprotected = util::header_raw(&self.unprotected)?;
-        let signatures = util::canonical_raw(&SignaturesRef(&self.signatures))?;
-        util::encode_prefixed(
+        for sig in &self.signatures {
+            sig.validate_complete(recheck)?;
+        }
+        let mut out = util::begin_message_array(
             prefix,
-            &(
-                serde_bytes::Bytes::new(&self.protected_raw),
-                &unprotected,
-                self.payload.as_deref().map(serde_bytes::Bytes::new),
-                &signatures,
-            ),
-        )
+            4,
+            &self.protected_raw,
+            &self.unprotected,
+            self.payload.as_deref(),
+            self.signatures.len().saturating_mul(80) + 1,
+        )?;
+        write_head(&mut out, 4, self.signatures.len() as u64);
+        for sig in &self.signatures {
+            sig.write_canonical_to(&mut out)?;
+        }
+        Ok(out)
     }
 
     /// Decodes a COSE_Sign message (tagged or untagged) without verifying it.
@@ -508,16 +448,14 @@ impl SignMessage {
         })
     }
 
-    /// Verifies every signature: each must validate with at least one
-    /// candidate verifier. A matching `kid` ranks a candidate first but is not
-    /// treated as a unique identity.
+    /// Verifies every signature: each must validate with at least one candidate verifier.
     pub fn verify(
         &self,
         verifiers: &[&dyn Verifier],
         external_aad: Option<&[u8]>,
     ) -> Result<(), Error> {
         let payload = util::require_embedded_payload(&self.payload, "SignMessage::verify")?;
-        self.verify_payload(verifiers, payload, external_aad.unwrap_or(&[]))
+        self.verify_payload(verifiers, payload, external_aad.unwrap_or(&[]), true)
     }
 
     /// Verifies every signature over a detached payload.
@@ -532,7 +470,12 @@ impl SignMessage {
                 "SignMessage carries an embedded payload; use verify".into(),
             ));
         }
-        self.verify_payload(verifiers, detached_payload, external_aad.unwrap_or(&[]))
+        self.verify_payload(
+            verifiers,
+            detached_payload,
+            external_aad.unwrap_or(&[]),
+            true,
+        )
     }
 
     fn verify_payload(
@@ -540,6 +483,7 @@ impl SignMessage {
         verifiers: &[&dyn Verifier],
         payload: &[u8],
         external_aad: &[u8],
+        recheck: bool,
     ) -> Result<(), Error> {
         self.state
             .require_complete("SignMessage must be decoded before verifying")?;
@@ -551,10 +495,12 @@ impl SignMessage {
         if self.signatures.is_empty() {
             return Err(Error::Custom("SignMessage has no signatures".into()));
         }
-        validate_layer(&self.protected, &self.unprotected, &self.protected_raw)?;
+        if recheck {
+            validate_layer(&self.protected, &self.unprotected, &self.protected_raw)?;
+        }
 
         for sig in &self.signatures {
-            sig.validate_complete()?;
+            sig.validate_complete(recheck)?;
             let kid = sig.kid()?;
             let tbs = Self::to_be_signed(
                 &self.protected_raw,
@@ -571,19 +517,18 @@ impl SignMessage {
                     .filter(|verifier| util::kid_match_rank(kid, verifier.kid()) == Some(rank))
                 {
                     matched_kid = true;
+                    let crit = verifier.understood_critical_headers();
                     if let Err(err) = self
                         .protected
-                        .ensure_crit_understood(verifier.understood_critical_headers())
+                        .ensure_crit_understood(crit)
+                        .and_then(|_| sig.protected.ensure_crit_understood(crit))
                         .and_then(|_| {
-                            sig.protected
-                                .ensure_crit_understood(verifier.understood_critical_headers())
+                            util::check_protected_alg(
+                                &sig.protected,
+                                &sig.unprotected,
+                                verifier.alg(),
+                            )
                         })
-                    {
-                        last_error = Some(err);
-                        continue;
-                    }
-                    if let Err(err) =
-                        util::check_protected_alg(&sig.protected, &sig.unprotected, verifier.alg())
                     {
                         last_error = Some(err);
                         continue;
@@ -614,7 +559,8 @@ impl SignMessage {
         external_aad: Option<&[u8]>,
     ) -> Result<Self, Error> {
         let msg = Self::from_slice(data)?;
-        msg.verify(verifiers, external_aad)?;
+        let payload = util::require_embedded_payload(&msg.payload, "SignMessage::verify")?;
+        msg.verify_payload(verifiers, payload, external_aad.unwrap_or(&[]), false)?;
         Ok(msg)
     }
 
@@ -626,41 +572,32 @@ impl SignMessage {
         external_aad: Option<&[u8]>,
     ) -> Result<Self, Error> {
         let msg = Self::from_slice(data)?;
-        msg.verify_detached(verifiers, detached_payload, external_aad)?;
+        if msg.payload.is_some() {
+            return Err(Error::Custom(
+                "SignMessage carries an embedded payload; use verify".into(),
+            ));
+        }
+        msg.verify_payload(
+            verifiers,
+            detached_payload,
+            external_aad.unwrap_or(&[]),
+            false,
+        )?;
         Ok(msg)
     }
 
-    /// Returns the body protected-header bytes used in signature structures.
-    pub fn protected_raw(&self) -> &[u8] {
-        &self.protected_raw
-    }
-
-    /// Extracts and validates RFC 9995 Hash Envelope metadata from this message.
-    pub fn hash_envelope(&self) -> Result<crate::HashEnvelope, Error> {
-        if self.state.initialized() {
-            validate_layer(&self.protected, &self.unprotected, &self.protected_raw)?;
-        } else {
-            validate_header_buckets(&self.protected, &self.unprotected)?;
-        }
-        crate::HashEnvelope::from_headers(&self.protected, &self.unprotected)
-    }
-
-    /// The on-the-wire CBOR tag for COSE_Sign.
-    pub const TAG: u64 = iana::CBORTagCOSESign;
+    util::impl_hash_envelope_method!();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn assert_cbor_shape<T: cbor2::Cbor>(tag: Option<u64>, array: bool) {
-        assert_eq!(T::TAG, tag);
-        assert_eq!(T::ARRAY, array);
-    }
-
     #[test]
     fn wire_metadata_declares_tagged_array_shape() {
-        assert_cbor_shape::<SignatureWire>(None, true);
-        assert_cbor_shape::<SignWire>(Some(iana::CBORTagCOSESign), true);
+        assert_eq!(SignatureWire::TAG, None);
+        const { assert!(SignatureWire::ARRAY) };
+        assert_eq!(SignWire::TAG, Some(iana::CBORTagCOSESign));
+        const { assert!(SignWire::ARRAY) };
     }
 }

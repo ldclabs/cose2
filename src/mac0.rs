@@ -7,10 +7,6 @@ use crate::{
     iana, tag, util, Error, Header, Label, Macer,
 };
 
-/// The on-the-wire COSE_Mac0 array: `[protected, unprotected, payload, tag]`.
-// Private wire types are decoded only after `tag::message_body` validates
-// their exact field kinds and rejects duplicate map keys. Decode byte strings
-// directly into their final buffers and header maps without a second pass.
 #[derive(Clone, Debug, PartialEq, Cbor)]
 #[cbor(tag = 17, array)]
 struct Mac0Wire {
@@ -41,66 +37,25 @@ pub struct Mac0Message {
 }
 
 impl Mac0Message {
-    /// Creates a new message with the given payload.
-    pub fn new(payload: Option<Vec<u8>>) -> Self {
-        Mac0Message {
-            payload,
-            ..Default::default()
-        }
-    }
-
-    /// Encodes the `MAC_structure` to be authenticated (RFC 9052 §6.3).
-    ///
-    /// This is the low-level helper for external or async MAC code. New
-    /// messages should usually call [`prepare_tag`](Self::prepare_tag) or
-    /// [`prepare_detached_tag`](Self::prepare_detached_tag) so the protected
-    /// header bytes stored in the message match the bytes being MACed.
-    pub fn to_be_maced(
-        protected_raw: &[u8],
-        external_aad: &[u8],
-        payload: &[u8],
-    ) -> Result<Vec<u8>, Error> {
-        util::encode_structure(&(
-            "MAC0",
-            serde_bytes::Bytes::new(protected_raw),
-            serde_bytes::Bytes::new(external_aad),
-            serde_bytes::Bytes::new(payload),
-        ))
-    }
-
-    /// Prepares this embedded-payload message for an externally produced tag.
-    ///
-    /// The returned bytes are the `MAC_structure` that must be MACed. After an
-    /// async or remote MAC service returns the tag bytes, call
-    /// [`set_tag`](Self::set_tag) and then [`to_vec`](Self::to_vec).
-    pub fn prepare_tag(
-        &mut self,
-        alg: Option<Label>,
-        kid: Option<&[u8]>,
-        external_aad: Option<&[u8]>,
-    ) -> Result<Vec<u8>, Error> {
-        let input = self.prepare_tag_input(alg, kid, None, external_aad)?;
-        self.state =
-            util::OperationState::Awaiting(util::PreparedPayload::new(self.payload.as_deref()));
-        Ok(input)
-    }
-
-    /// Prepares this detached-payload message for an externally produced tag.
-    ///
-    /// The message's on-the-wire payload is set to `nil`; `detached_payload` is
-    /// used only in the `MAC_structure`.
-    pub fn prepare_detached_tag(
-        &mut self,
-        alg: Option<Label>,
-        kid: Option<&[u8]>,
-        detached_payload: &[u8],
-        external_aad: Option<&[u8]>,
-    ) -> Result<Vec<u8>, Error> {
-        let input = self.prepare_tag_input(alg, kid, Some(detached_payload), external_aad)?;
-        self.payload = None;
-        self.state = util::OperationState::Awaiting(util::PreparedPayload::new(None));
-        Ok(input)
-    }
+    util::impl_single_auth_methods!(
+        msg: Mac0Message,
+        name: "Mac0Message",
+        context: "MAC0",
+        prefix: tag::MAC0_PREFIX,
+        field: tag,
+        to_be_fn: to_be_maced,
+        prepare_fn: prepare_tag,
+        prepare_detached_fn: prepare_detached_tag,
+        prepare_input_fn: prepare_tag_input,
+        create_trait: Macer,
+        create_call: mac_create,
+        create_fn: compute,
+        create_detached_fn: compute_detached,
+        create_encode_fn: compute_and_encode,
+        create_detached_encode_fn: compute_detached_and_encode,
+        verify_trait: Macer,
+        accessor_fn: tag,
+    );
 
     fn prepare_tag_input(
         &mut self,
@@ -109,115 +64,57 @@ impl Mac0Message {
         detached_payload: Option<&[u8]>,
         external_aad: Option<&[u8]>,
     ) -> Result<Vec<u8>, Error> {
-        let payload = match detached_payload {
-            Some(bytes) => bytes,
-            None => util::require_embedded_payload(&self.payload, "Mac0Message::prepare_tag")?,
-        };
-        let raw = util::prepare_headers(&mut self.protected, &mut self.unprotected, alg, kid)?;
-        let input = Self::to_be_maced(&raw, external_aad.unwrap_or_default(), payload)?;
-        self.protected_raw = raw;
-        self.tag.clear();
-        self.state = util::OperationState::Prepared;
-        Ok(input)
+        util::prepare_auth_input(
+            "MAC0",
+            "Mac0Message::prepare_tag",
+            &mut self.protected,
+            &mut self.unprotected,
+            &self.payload,
+            detached_payload,
+            alg,
+            kid,
+            external_aad,
+            &mut self.protected_raw,
+            &mut self.tag,
+            &mut self.state,
+        )
     }
 
     /// Stores externally produced tag bytes on this message.
     pub fn set_tag(&mut self, tag: impl Into<Vec<u8>>) -> Result<(), Error> {
-        if let util::OperationState::Awaiting(inputs) = &self.state {
-            inputs.check(self.payload.as_deref())?;
-        }
-        util::sync_protected_raw(
+        util::attach_auth_result(
             &self.protected,
             &self.unprotected,
+            self.payload.as_deref(),
             &mut self.protected_raw,
-            &self.state,
-        )?;
-        self.tag = tag.into();
-        self.state = util::OperationState::Complete;
-        Ok(())
+            &mut self.tag,
+            &mut self.state,
+            tag.into(),
+        )
     }
 
-    /// Computes the authentication tag with `macer`.
-    pub fn compute(&mut self, macer: &dyn Macer, external_aad: Option<&[u8]>) -> Result<(), Error> {
-        let input = self.prepare_tag_input(macer.alg(), macer.kid(), None, external_aad)?;
-        self.tag = macer.mac_create(&input)?;
-        self.state = util::OperationState::Complete;
-        Ok(())
-    }
+    util::impl_cose_encoding_methods!(
+        iana::CBORTagCOSEMac0,
+        tag::MAC0_PREFIX,
+        tag::CWT_MAC0_PREFIX
+    );
 
-    /// Computes the authentication tag over a detached payload.
-    ///
-    /// The message's on-the-wire payload is set to `nil`; `detached_payload`
-    /// is used only in the `MAC_structure`.
-    pub fn compute_detached(
-        &mut self,
-        macer: &dyn Macer,
-        detached_payload: &[u8],
-        external_aad: Option<&[u8]>,
-    ) -> Result<(), Error> {
-        let input = self.prepare_tag_input(
-            macer.alg(),
-            macer.kid(),
-            Some(detached_payload),
-            external_aad,
-        )?;
-        self.tag = macer.mac_create(&input)?;
-        self.payload = None;
-        self.state = util::OperationState::Complete;
-        Ok(())
-    }
-
-    /// Computes the tag and encodes the message to tagged COSE_Mac0 bytes.
-    pub fn compute_and_encode(
-        &mut self,
-        macer: &dyn Macer,
-        external_aad: Option<&[u8]>,
-    ) -> Result<Vec<u8>, Error> {
-        self.compute(macer, external_aad)?;
-        self.to_vec()
-    }
-
-    /// Computes a detached-payload tag and encodes the message.
-    pub fn compute_detached_and_encode(
-        &mut self,
-        macer: &dyn Macer,
-        detached_payload: &[u8],
-        external_aad: Option<&[u8]>,
-    ) -> Result<Vec<u8>, Error> {
-        self.compute_detached(macer, detached_payload, external_aad)?;
-        self.to_vec()
-    }
-
-    /// Encodes a computed message to tagged COSE_Mac0 bytes.
-    pub fn to_vec(&self) -> Result<Vec<u8>, Error> {
-        self.encode(tag::MAC0_PREFIX)
-    }
-
-    /// Encodes this tagged COSE_Mac0 as a CWT (`61(17(...))`).
-    pub fn to_cwt_vec(&self) -> Result<Vec<u8>, Error> {
-        self.encode(tag::CWT_MAC0_PREFIX)
-    }
-
-    /// Encodes a computed message to canonical COSE_Mac0 bytes without the CBOR tag.
-    pub fn to_untagged_vec(&self) -> Result<Vec<u8>, Error> {
-        self.encode(&[])
-    }
-
-    /// Serializes the wire array borrowing this message's buffers.
-    fn encode(&self, prefix: &[u8]) -> Result<Vec<u8>, Error> {
+    fn encode(&self, prefix: &[u8], recheck: bool) -> Result<Vec<u8>, Error> {
         self.state
             .require_complete("Mac0Message must be computed before encoding")?;
-        validate_layer(&self.protected, &self.unprotected, &self.protected_raw)?;
-        let unprotected = util::header_raw(&self.unprotected)?;
-        util::encode_prefixed(
+        if recheck {
+            validate_layer(&self.protected, &self.unprotected, &self.protected_raw)?;
+        }
+        let mut out = util::begin_message_array(
             prefix,
-            &(
-                serde_bytes::Bytes::new(&self.protected_raw),
-                &unprotected,
-                self.payload.as_deref().map(serde_bytes::Bytes::new),
-                serde_bytes::Bytes::new(&self.tag),
-            ),
-        )
+            4,
+            &self.protected_raw,
+            &self.unprotected,
+            self.payload.as_deref(),
+            util::bstr_encoded_len(&self.tag),
+        )?;
+        util::write_bstr(&mut out, &self.tag);
+        Ok(out)
     }
 
     /// Decodes a COSE_Mac0 message (tagged or untagged) without verifying it.
@@ -236,103 +133,35 @@ impl Mac0Message {
         })
     }
 
-    /// Verifies the authentication tag with `macer`.
-    pub fn verify(&self, macer: &dyn Macer, external_aad: Option<&[u8]>) -> Result<(), Error> {
-        self.state
-            .require_complete("Mac0Message must be decoded before verifying")?;
-        let payload = util::require_embedded_payload(&self.payload, "Mac0Message::verify")?;
-        self.verify_payload(macer, payload, external_aad.unwrap_or(&[]))
-    }
-
-    /// Verifies the authentication tag over a detached payload.
-    pub fn verify_detached(
-        &self,
-        macer: &dyn Macer,
-        detached_payload: &[u8],
-        external_aad: Option<&[u8]>,
-    ) -> Result<(), Error> {
-        self.state
-            .require_complete("Mac0Message must be decoded before verifying")?;
-        if self.payload.is_some() {
-            return Err(Error::Custom(
-                "Mac0Message carries an embedded payload; use verify".into(),
-            ));
-        }
-        self.verify_payload(macer, detached_payload, external_aad.unwrap_or(&[]))
-    }
-
     fn verify_payload(
         &self,
         macer: &dyn Macer,
         payload: &[u8],
         external_aad: &[u8],
+        recheck: bool,
     ) -> Result<(), Error> {
-        validate_layer(&self.protected, &self.unprotected, &self.protected_raw)?;
-        self.protected
-            .ensure_crit_understood(macer.understood_critical_headers())?;
-        util::check_protected_alg(&self.protected, &self.unprotected, macer.alg())?;
+        util::verify_layer_headers(
+            &self.protected,
+            &self.unprotected,
+            &self.protected_raw,
+            macer.understood_critical_headers(),
+            macer.alg(),
+            recheck,
+        )?;
         let tbm = Self::to_be_maced(&self.protected_raw, external_aad, payload)?;
         macer.mac_verify(&tbm, &self.tag)
     }
 
-    /// Decodes and verifies a COSE_Mac0 message in one step.
-    pub fn verify_and_decode(
-        macer: &dyn Macer,
-        data: &[u8],
-        external_aad: Option<&[u8]>,
-    ) -> Result<Self, Error> {
-        let msg = Self::from_slice(data)?;
-        msg.verify(macer, external_aad)?;
-        Ok(msg)
-    }
-
-    /// Decodes and verifies a detached-payload COSE_Mac0 message in one step.
-    pub fn verify_detached_and_decode(
-        macer: &dyn Macer,
-        data: &[u8],
-        detached_payload: &[u8],
-        external_aad: Option<&[u8]>,
-    ) -> Result<Self, Error> {
-        let msg = Self::from_slice(data)?;
-        msg.verify_detached(macer, detached_payload, external_aad)?;
-        Ok(msg)
-    }
-
-    /// Returns the authentication tag (empty until computed/decoded).
-    pub fn tag(&self) -> &[u8] {
-        &self.tag
-    }
-
-    /// Returns the protected-header bytes used in the MAC structure.
-    pub fn protected_raw(&self) -> &[u8] {
-        &self.protected_raw
-    }
-
-    /// Extracts and validates RFC 9995 Hash Envelope metadata from this message.
-    pub fn hash_envelope(&self) -> Result<crate::HashEnvelope, Error> {
-        if self.state.initialized() {
-            validate_layer(&self.protected, &self.unprotected, &self.protected_raw)?;
-        } else {
-            validate_header_buckets(&self.protected, &self.unprotected)?;
-        }
-        crate::HashEnvelope::from_headers(&self.protected, &self.unprotected)
-    }
-
-    /// The on-the-wire CBOR tag for COSE_Mac0.
-    pub const TAG: u64 = iana::CBORTagCOSEMac0;
+    util::impl_hash_envelope_method!();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn assert_cbor_shape<T: cbor2::Cbor>(tag: Option<u64>, array: bool) {
-        assert_eq!(T::TAG, tag);
-        assert_eq!(T::ARRAY, array);
-    }
-
     #[test]
     fn wire_metadata_declares_tagged_array_shape() {
-        assert_cbor_shape::<Mac0Wire>(Some(iana::CBORTagCOSEMac0), true);
+        assert_eq!(Mac0Wire::TAG, Some(iana::CBORTagCOSEMac0));
+        const { assert!(Mac0Wire::ARRAY) };
     }
 }

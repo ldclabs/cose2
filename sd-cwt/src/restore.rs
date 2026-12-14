@@ -1,14 +1,15 @@
 //! Disclosure matching, bounded restoration and removal of undisclosed claims.
 
 use crate::validation::{
-    definite_cbor_limits, protected_cwt_claims, validate_confirmation_key,
-    validate_protected_encoding, validate_root_disclosure_key,
+    protected_cwt_claims, validate_confirmation_key, validate_protected_encoding,
+    validate_root_disclosure_key,
 };
 use crate::{
-    default_hasher_for_sd_alg, disclosures_from_unprotected, expect_owned_bytes,
-    is_redacted_claim_keys_label, label_from_value, redacted_claim_keys_label, redacted_element,
-    sd_alg, Disclosure, DisclosureKind, ProcessingLimits, RedactionHasher, TraversalBudget,
-    REDACTED_CLAIM_KEYS_SIMPLE, REDACTED_ELEMENT_TAG, TO_BE_DECOY_TAG, TO_BE_REDACTED_TAG,
+    decode_payload_claims_map, default_hasher_for_sd_alg, disclosures_from_unprotected,
+    expect_owned_bytes, is_redacted_claim_keys_label, key_matches_ref, label_from_value,
+    redacted_claim_keys_label, redacted_element, sd_alg, Disclosure, DisclosureKind, MapKeyRef,
+    ProcessingLimits, RedactionHasher, SortedIntGate, TraversalBudget, REDACTED_CLAIM_KEYS_SIMPLE,
+    REDACTED_ELEMENT_TAG, TO_BE_DECOY_TAG, TO_BE_REDACTED_TAG,
 };
 use cbor2::Value;
 use cose2::{Error, Label};
@@ -202,20 +203,7 @@ where
             expected: expected.to_string(),
         });
     }
-    let payload = message
-        .payload
-        .as_deref()
-        .ok_or_else(|| Error::custom("SD-CWT message must carry an embedded payload"))?;
-    if payload.len() > limits.max_input_bytes {
-        return Err(Error::limit("SD-CWT payload bytes", limits.max_input_bytes));
-    }
-    cose2::validate_cbor(payload, definite_cbor_limits(limits))?;
-    let value: Value = cbor2::from_slice(payload)?;
-    if !matches!(value, Value::Map(_)) {
-        return Err(Error::UnexpectedType(
-            "SD-CWT payload must be a claims map".into(),
-        ));
-    }
+    let value = decode_payload_claims_map(message, limits)?;
     restore_with_protected_claims(
         value,
         protected_cwt_claims(message)?,
@@ -263,7 +251,7 @@ impl DisclosureMap {
                     budget.limits.max_disclosure_bytes,
                 ));
             }
-            budget.consume(disclosure.item_count()?)?;
+            budget.consume(disclosure.item_count())?;
             let hash = disclosure.redacted_hash(hasher);
             let entry = match entries.entry(hash) {
                 std::collections::hash_map::Entry::Occupied(_) => {
@@ -336,7 +324,7 @@ fn restore_value(
 }
 
 fn restore_map(
-    entries: Vec<(Value, Value)>,
+    mut entries: Vec<(Value, Value)>,
     pending: &mut DisclosureMap,
     mode: RestoreMode,
     stats: &mut RestoreStats,
@@ -344,25 +332,28 @@ fn restore_map(
     depth: usize,
 ) -> Result<Value, Error> {
     budget.container(entries.len())?;
-    let mut output = Vec::with_capacity(entries.len());
-    let mut output_keys = HashSet::<Label>::with_capacity(entries.len());
+    let total_len = entries.len();
+    let mut gate = SortedIntGate::default();
+    let mut heap_keys: Option<HashSet<Label>> = None;
     let mut redacted_hashes = Vec::new();
     let mut saw_redacted_keys = false;
+    let mut write = 0usize;
 
-    for (key, value) in entries {
+    for read in 0..total_len {
         budget.enter(depth + 1)?;
-        if is_redacted_claim_keys_label(&key) {
+        if is_redacted_claim_keys_label(&entries[read].0) {
             if saw_redacted_keys {
                 return Err(Error::verify("duplicate redacted_claim_keys entry"));
             }
             saw_redacted_keys = true;
-            let Value::Array(hashes) = value else {
+            let Value::Array(hashes) = std::mem::replace(&mut entries[read].1, Value::Null) else {
                 return Err(Error::UnexpectedType(
                     "redacted_claim_keys value must be an array".into(),
                 ));
             };
             budget.enter(depth + 1)?;
             budget.container(hashes.len())?;
+            redacted_hashes.reserve(hashes.len());
             for hash in hashes {
                 budget.enter(depth + 2)?;
                 redacted_hashes.push(expect_owned_bytes(
@@ -373,23 +364,55 @@ fn restore_map(
             continue;
         }
 
-        let label = label_from_value(&key).map_err(|_| {
+        let key_ref = MapKeyRef::from_claim_value(&entries[read].0).map_err(|_| {
             Error::UnexpectedType("issued SD-CWT map keys must be integers or text".into())
         })?;
-        if !output_keys.insert(label) {
-            return Err(Error::verify(format!("duplicate claim key {key}")));
-        }
-        let value = if pending.validate_claims
-            && depth == 0
-            && key == Value::from(cose2::iana::CWTClaimCnf)
-        {
-            validate_confirmation_key(&value, budget, depth + 1)?;
-            value
-        } else {
-            restore_value(value, pending, mode, stats, budget, depth + 1)?
+        let is_unique = match gate.try_accept(key_ref) {
+            Some(ok) => ok,
+            None => {
+                if let Some(set) = &mut heap_keys {
+                    set.insert(key_ref.to_claim_label())
+                } else if write < 16 {
+                    !entries[..write]
+                        .iter()
+                        .any(|(k, _)| key_matches_ref(k, key_ref))
+                } else {
+                    let mut set = HashSet::with_capacity(total_len);
+                    for (k, _) in &entries[..write] {
+                        set.insert(label_from_value(k)?);
+                    }
+                    let ok = set.insert(key_ref.to_claim_label());
+                    heap_keys = Some(set);
+                    ok
+                }
+            }
         };
-        output.push((key, value));
+        if !is_unique {
+            return Err(Error::verify(format!(
+                "duplicate claim key {}",
+                entries[read].0
+            )));
+        }
+
+        let is_root_cnf = pending.validate_claims
+            && depth == 0
+            && key_ref == MapKeyRef::Int(i128::from(cose2::iana::CWTClaimCnf));
+        let raw_val = std::mem::replace(&mut entries[read].1, Value::Null);
+        let value = if is_root_cnf {
+            validate_confirmation_key(&raw_val, budget, depth + 1)?;
+            raw_val
+        } else {
+            restore_value(raw_val, pending, mode, stats, budget, depth + 1)?
+        };
+        if write == read {
+            entries[write].1 = value;
+        } else {
+            let key = std::mem::replace(&mut entries[read].0, Value::Null);
+            entries[write] = (key, value);
+        }
+        write += 1;
     }
+    entries.truncate(write);
 
     let mut undisclosed_hashes = Vec::new();
     for hash in redacted_hashes {
@@ -399,12 +422,26 @@ fn restore_map(
                     if pending.validate_claims && depth == 0 {
                         validate_root_disclosure_key(&key)?;
                     }
-                    if !output_keys.insert(key.clone()) {
+                    let key_ref = MapKeyRef::from_label(&key);
+                    let is_unique = if let Some(set) = &mut heap_keys {
+                        set.insert(key.clone())
+                    } else if entries.len() < 16 {
+                        !entries.iter().any(|(k, _)| key_matches_ref(k, key_ref))
+                    } else {
+                        let mut set = HashSet::with_capacity(entries.len() + 4);
+                        for (k, _) in &entries {
+                            set.insert(label_from_value(k)?);
+                        }
+                        let ok = set.insert(key.clone());
+                        heap_keys = Some(set);
+                        ok
+                    };
+                    if !is_unique {
                         return Err(Error::verify(format!("duplicate claim key {key}")));
                     }
-                    budget.container(output_keys.len())?;
+                    budget.container(entries.len() + 1)?;
                     let value = restore_value(value, pending, mode, stats, budget, depth + 1)?;
-                    output.push((Value::from(key), value));
+                    entries.push((Value::from(key), value));
                     stats.disclosed += 1;
                 }
                 DisclosureKind::Decoy { .. } => {
@@ -431,17 +468,17 @@ fn restore_map(
     }
 
     if !undisclosed_hashes.is_empty() {
-        output.push((
+        entries.push((
             redacted_claim_keys_label(),
             Value::Array(undisclosed_hashes),
         ));
     }
 
-    Ok(Value::Map(output))
+    Ok(Value::Map(entries))
 }
 
 fn restore_array(
-    items: Vec<Value>,
+    mut items: Vec<Value>,
     pending: &mut DisclosureMap,
     mode: RestoreMode,
     stats: &mut RestoreStats,
@@ -449,9 +486,10 @@ fn restore_array(
     depth: usize,
 ) -> Result<Value, Error> {
     budget.container(items.len())?;
-    let mut output = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
+    let mut write = 0usize;
+    for read in 0..items.len() {
+        let item = std::mem::replace(&mut items[read], Value::Null);
+        let restored = match item {
             Value::Tag(tag, inner) if tag == REDACTED_ELEMENT_TAG => {
                 budget.enter(depth + 1)?;
                 budget.enter(depth + 2)?;
@@ -459,18 +497,19 @@ fn restore_array(
                 match pending.remove(&hash)? {
                     Some(disclosure) => match disclosure.kind {
                         DisclosureKind::Element { value, .. } => {
-                            output.push(restore_value(
+                            stats.disclosed += 1;
+                            Some(restore_value(
                                 value,
                                 pending,
                                 mode,
                                 stats,
                                 budget,
                                 depth + 1,
-                            )?);
-                            stats.disclosed += 1;
+                            )?)
                         }
                         DisclosureKind::Decoy { .. } => {
                             stats.decoys += 1;
+                            None
                         }
                         DisclosureKind::Claim { .. } => {
                             return Err(Error::verify(
@@ -480,9 +519,7 @@ fn restore_array(
                     },
                     None if mode == RestoreMode::Verifier => {
                         stats.removed_redactions += 1;
-                        if pending.validate_claims {
-                            output.push(redacted_element(hash));
-                        }
+                        pending.validate_claims.then(|| redacted_element(hash))
                     }
                     None => {
                         return Err(Error::verify(
@@ -491,7 +528,7 @@ fn restore_array(
                     }
                 }
             }
-            other => output.push(restore_value(
+            other => Some(restore_value(
                 other,
                 pending,
                 mode,
@@ -499,7 +536,12 @@ fn restore_array(
                 budget,
                 depth + 1,
             )?),
+        };
+        if let Some(value) = restored {
+            items[write] = value;
+            write += 1;
         }
     }
-    Ok(Value::Array(output))
+    items.truncate(write);
+    Ok(Value::Array(items))
 }

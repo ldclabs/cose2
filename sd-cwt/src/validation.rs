@@ -2,13 +2,13 @@
 
 use crate::restore::restore_with_protected_claims;
 use crate::{
-    aead_encrypted_disclosures_from_unprotected_with_limits, default_hasher_for_sd_alg,
-    disclosures_from_unprotected_with_limits, expect_bytes, is_redacted_claim_keys_label,
-    label_from_value, sd_aead, sd_alg, AeadEncryptedDisclosure, DisclosureKind, ProcessingLimits,
-    RestoreMode, RestoreReport, TraversalBudget, CONTENT_FORMAT_SD_CWT, CWT_CLAIM_CNONCE,
-    CWT_CLAIM_VCT, HEADER_CWT_CLAIMS, HEADER_SD_AEAD, HEADER_SD_AEAD_ENCRYPTED_CLAIMS,
-    HEADER_SD_ALG, HEADER_SD_CLAIMS, HEADER_TYP, REDACTED_CLAIM_KEYS_SIMPLE, REDACTED_ELEMENT_TAG,
-    TO_BE_DECOY_TAG, TO_BE_REDACTED_TAG,
+    aead_encrypted_disclosures_from_unprotected_with_limits, decode_payload_claims_map,
+    default_hasher_for_sd_alg, disclosures_from_unprotected_with_limits, expect_bytes,
+    is_redacted_claim_keys_label, key_matches_ref, sd_aead, sd_alg, AeadEncryptedDisclosure,
+    DisclosureKind, MapKeyRef, ProcessingLimits, RestoreMode, RestoreReport, SortedIntGate,
+    TraversalBudget, CONTENT_FORMAT_SD_CWT, CWT_CLAIM_CNONCE, CWT_CLAIM_VCT, HEADER_CWT_CLAIMS,
+    HEADER_SD_AEAD, HEADER_SD_AEAD_ENCRYPTED_CLAIMS, HEADER_SD_ALG, HEADER_SD_CLAIMS, HEADER_TYP,
+    REDACTED_CLAIM_KEYS_SIMPLE, REDACTED_ELEMENT_TAG, TO_BE_DECOY_TAG, TO_BE_REDACTED_TAG,
 };
 use cbor2::Value;
 use cose2::{cwt::NumericDate, Error, Label};
@@ -27,7 +27,8 @@ pub fn verify_and_decode_sd_cwt(
         return Err(Error::limit("SD-CWT input bytes", limits.max_input_bytes));
     }
     let message = cose2::Sign1Message::from_slice_with_limits(data, definite_cbor_limits(limits))?;
-    validate_sd_headers(&message, limits)?;
+    // `Sign1Message::from_slice_with_limits` already validated `protected` under `definite_cbor_limits`.
+    validate_sd_headers_checked(&message, limits)?;
     let verifier = SdCriticalVerifier::new(verifier);
     message.verify(&verifier, external_aad)?;
     Ok(message)
@@ -135,23 +136,7 @@ impl SdCwtValidator {
             self.options.aead_nonce_size,
         )?;
 
-        let payload = message
-            .payload
-            .as_deref()
-            .ok_or_else(|| Error::custom("SD-CWT message must carry an embedded payload"))?;
-        if payload.len() > self.options.limits.max_input_bytes {
-            return Err(Error::limit(
-                "SD-CWT payload bytes",
-                self.options.limits.max_input_bytes,
-            ));
-        }
-        cose2::validate_cbor(payload, definite_cbor_limits(self.options.limits))?;
-        let value: Value = cbor2::from_slice(payload)?;
-        if !matches!(value, Value::Map(_)) {
-            return Err(Error::UnexpectedType(
-                "SD-CWT payload must be a claims map".into(),
-            ));
-        }
+        let value = decode_payload_claims_map(message, self.options.limits)?;
 
         let hasher = default_hasher_for_sd_alg(sd_alg(&message.protected)?)?;
         let mut report = restore_with_protected_claims(
@@ -237,6 +222,13 @@ fn validate_sd_headers(
     limits: ProcessingLimits,
 ) -> Result<(), Error> {
     validate_protected_encoding(message, limits)?;
+    validate_sd_headers_checked(message, limits)
+}
+
+fn validate_sd_headers_checked(
+    message: &cose2::Sign1Message,
+    limits: ProcessingLimits,
+) -> Result<(), Error> {
     for label in [HEADER_SD_CLAIMS, HEADER_SD_AEAD_ENCRYPTED_CLAIMS] {
         if message.protected.contains_key(label) {
             return Err(Error::custom(format!(
@@ -280,7 +272,7 @@ fn validate_sd_headers(
         )));
     }
     if let Some(claims) = protected_cwt_claims_ref(message)? {
-        validate_issued_value(claims, &mut TraversalBudget::new(limits), 0)?;
+        validate_value_tree(claims, &mut TraversalBudget::new(limits), 0, true)?;
     }
     validate_safe_headers(message, limits)
 }
@@ -305,13 +297,9 @@ fn is_media_type_token(value: &str) -> bool {
             .as_bytes()
             .first()
             .is_some_and(u8::is_ascii_alphanumeric)
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
-                )
-        })
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
 }
 
 fn is_fully_specified_signature_algorithm(algorithm: i64) -> bool {
@@ -431,7 +419,7 @@ fn validate_safe_headers(
             if skip_cwt_claims && *label == Label::Int(HEADER_CWT_CLAIMS) {
                 continue;
             }
-            validate_safe_value(value, &mut budget, 1)?;
+            validate_value_tree(value, &mut budget, 1, false)?;
         }
     }
     Ok(())
@@ -445,59 +433,13 @@ pub(super) fn validate_confirmation_key(
     if !matches!(value, Value::Map(_)) {
         return Err(Error::UnexpectedType("SD-CWT cnf must be a map".into()));
     }
-    validate_safe_value(value, budget, depth)
-}
-
-fn validate_safe_value(
-    value: &Value,
-    budget: &mut TraversalBudget,
-    depth: usize,
-) -> Result<(), Error> {
-    budget.enter(depth)?;
-    match value {
-        Value::Array(items) => {
-            budget.container(items.len())?;
-            for item in items {
-                validate_safe_value(item, budget, depth + 1)?;
-            }
-        }
-        Value::Map(entries) => {
-            budget.container(entries.len())?;
-            let mut keys = HashSet::with_capacity(entries.len());
-            for (key, value) in entries {
-                budget.enter(depth + 1)?;
-                let key = safe_map_key(key)?;
-                if !keys.insert(key) {
-                    return Err(Error::verify("duplicate safe-map key"));
-                }
-                validate_safe_value(value, budget, depth + 1)?;
-            }
-        }
-        Value::Tag(tag, _)
-            if matches!(
-                *tag,
-                TO_BE_REDACTED_TAG | REDACTED_ELEMENT_TAG | TO_BE_DECOY_TAG
-            ) =>
-        {
-            return Err(Error::UnexpectedType(format!(
-                "SD-CWT reserved tag {tag} is not permitted in a safe value"
-            )));
-        }
-        Value::Tag(_, inner) => validate_safe_value(inner, budget, depth + 1)?,
-        Value::Simple(simple) if simple.value() == REDACTED_CLAIM_KEYS_SIMPLE => {
-            return Err(Error::UnexpectedType(
-                "simple(59) is not permitted in an SD-CWT safe value".into(),
-            ));
-        }
-        _ => {}
-    }
-    Ok(())
+    validate_value_tree(value, budget, depth, false)
 }
 
 pub(super) fn validate_disclosure_value(
     disclosure: &DisclosureKind,
     limits: ProcessingLimits,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     let (arity, value) = match disclosure {
         DisclosureKind::Claim { value, .. } => (3, Some(value)),
         DisclosureKind::Element { value, .. } => (2, Some(value)),
@@ -511,30 +453,32 @@ pub(super) fn validate_disclosure_value(
         budget.enter(1)?; // claim key
     }
     if let Some(value) = value {
-        validate_issued_value(value, &mut budget, 1)?;
+        validate_value_tree(value, &mut budget, 1, true)?;
     }
-    Ok(())
+    Ok(budget.visited)
 }
 
-fn validate_issued_value(
+fn validate_value_tree(
     value: &Value,
     budget: &mut TraversalBudget,
     depth: usize,
+    allow_redactions: bool,
 ) -> Result<(), Error> {
     budget.enter(depth)?;
     match value {
         Value::Map(entries) => {
             budget.container(entries.len())?;
-            let mut keys = HashSet::with_capacity(entries.len());
+            let mut gate = SortedIntGate::default();
+            let mut heap_keys: Option<HashSet<MapKeyRef<'_>>> = None;
             let mut saw_markers = false;
-            for (key, value) in entries {
+            for (idx, (key, val)) in entries.iter().enumerate() {
                 budget.enter(depth + 1)?;
-                if is_redacted_claim_keys_label(key) {
+                if allow_redactions && is_redacted_claim_keys_label(key) {
                     if saw_markers {
                         return Err(Error::verify("duplicate issued SD-CWT map key"));
                     }
                     saw_markers = true;
-                    let Value::Array(hashes) = value else {
+                    let Value::Array(hashes) = val else {
                         return Err(Error::UnexpectedType(
                             "redacted_claim_keys value must be an array".into(),
                         ));
@@ -545,24 +489,63 @@ fn validate_issued_value(
                         budget.enter(depth + 2)?;
                         expect_bytes(hash, "redacted_claim_keys entry")?;
                     }
-                } else {
-                    if !keys.insert(label_from_value(key)?) {
-                        return Err(Error::verify("duplicate issued SD-CWT map key"));
-                    }
-                    validate_issued_value(value, budget, depth + 1)?;
+                    continue;
                 }
+
+                let key_ref = if allow_redactions {
+                    MapKeyRef::from_claim_value(key)?
+                } else {
+                    MapKeyRef::from_safe_value(key)?
+                };
+                let is_unique = match gate.try_accept(key_ref) {
+                    Some(ok) => ok,
+                    None => {
+                        if let Some(set) = &mut heap_keys {
+                            set.insert(key_ref)
+                        } else if idx < 16 {
+                            !entries[..idx]
+                                .iter()
+                                .any(|(k, _)| key_matches_ref(k, key_ref))
+                        } else {
+                            let mut set = HashSet::with_capacity(entries.len());
+                            for (k, _) in &entries[..idx] {
+                                if !(allow_redactions && is_redacted_claim_keys_label(k)) {
+                                    let prev = if allow_redactions {
+                                        MapKeyRef::from_claim_value(k)?
+                                    } else {
+                                        MapKeyRef::from_safe_value(k)?
+                                    };
+                                    set.insert(prev);
+                                }
+                            }
+                            let ok = set.insert(key_ref);
+                            heap_keys = Some(set);
+                            ok
+                        }
+                    }
+                };
+                if !is_unique {
+                    return Err(Error::verify(if allow_redactions {
+                        "duplicate issued SD-CWT map key"
+                    } else {
+                        "duplicate safe-map key"
+                    }));
+                }
+                validate_value_tree(val, budget, depth + 1, allow_redactions)?;
             }
         }
         Value::Array(items) => {
             budget.container(items.len())?;
             for item in items {
-                if let Value::Tag(REDACTED_ELEMENT_TAG, inner) = item {
-                    budget.enter(depth + 1)?;
-                    budget.enter(depth + 2)?;
-                    expect_bytes(inner, "redacted array element hash")?;
-                } else {
-                    validate_issued_value(item, budget, depth + 1)?;
+                if allow_redactions {
+                    if let Value::Tag(REDACTED_ELEMENT_TAG, inner) = item {
+                        budget.enter(depth + 1)?;
+                        budget.enter(depth + 2)?;
+                        expect_bytes(inner, "redacted array element hash")?;
+                        continue;
+                    }
                 }
+                validate_value_tree(item, budget, depth + 1, allow_redactions)?;
             }
         }
         Value::Tag(tag, _)
@@ -575,7 +558,7 @@ fn validate_issued_value(
                 "SD-CWT tag {tag} is not valid in this value position"
             )));
         }
-        Value::Tag(_, inner) => validate_issued_value(inner, budget, depth + 1)?,
+        Value::Tag(_, inner) => validate_value_tree(inner, budget, depth + 1, allow_redactions)?,
         Value::Simple(simple) if simple.value() == REDACTED_CLAIM_KEYS_SIMPLE => {
             return Err(Error::UnexpectedType(
                 "simple(59) is only valid as a redacted_claim_keys map key".into(),
@@ -594,24 +577,6 @@ pub(super) fn validate_text_label(label: &Label) -> Result<(), Error> {
     } else {
         Ok(())
     }
-}
-
-fn safe_map_key(value: &Value) -> Result<Vec<u8>, Error> {
-    match value {
-        Value::Integer(_) => {}
-        Value::Text(value) if (1..=255).contains(&value.len()) => {}
-        Value::Text(_) => {
-            return Err(Error::UnexpectedType(
-                "SD-CWT text map keys must contain 1 to 255 octets".into(),
-            ));
-        }
-        _ => {
-            return Err(Error::UnexpectedType(
-                "SD-CWT safe-map keys must be integers or text strings".into(),
-            ));
-        }
-    }
-    Ok(cbor2::to_canonical_vec(value)?)
 }
 
 pub(super) fn protected_cwt_claims(message: &cose2::Sign1Message) -> Result<Option<Value>, Error> {
@@ -639,12 +604,14 @@ fn claim_value<'a>(maps: &[&'a [(Value, Value)]], label: i64) -> Option<&'a Valu
     maps.iter().find_map(|entries| map_value(entries, label))
 }
 
-fn visible_map(entries: &[(Value, Value)]) -> Result<HashMap<Label, &Value>, Error> {
-    entries
-        .iter()
-        .filter(|(key, _)| !is_redacted_claim_keys_label(key))
-        .map(|(key, value)| Ok((label_from_value(key)?, value)))
-        .collect()
+fn visible_map(entries: &[(Value, Value)]) -> Result<HashMap<MapKeyRef<'_>, &Value>, Error> {
+    let mut map = HashMap::with_capacity(entries.len());
+    for (key, value) in entries {
+        if !is_redacted_claim_keys_label(key) {
+            map.insert(MapKeyRef::from_claim_value(key)?, value);
+        }
+    }
+    Ok(map)
 }
 
 fn validate_matching_claims(
@@ -659,7 +626,7 @@ fn validate_matching_claims(
         if is_redacted_claim_keys_label(key) {
             continue;
         }
-        if let Some(other) = header.get(&label_from_value(key)?) {
+        if let Some(other) = header.get(&MapKeyRef::from_claim_value(key)?) {
             if !claim_values_match(value, other, &mut budget)? {
                 return Err(Error::verify(format!(
                     "CWT_Claims header and payload disagree for claim {key}"
@@ -699,7 +666,7 @@ fn claim_values_match(
                 if is_redacted_claim_keys_label(key) {
                     continue;
                 }
-                match right_values.remove(&label_from_value(key)?) {
+                match right_values.remove(&MapKeyRef::from_claim_value(key)?) {
                     Some(other) if !claim_values_match(value, other, budget)? => return Ok(false),
                     None if right_hidden == 0 => return Ok(false),
                     None => right_hidden -= 1,

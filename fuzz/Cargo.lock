@@ -19,9 +19,9 @@ dependencies = [
 
 [[package]]
 name = "cbor2"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69ec5b9b6d704f65fbc05a5c3a669d7ed5f59891c0d895d9c0252d0f1cba6cc8"
+checksum = "b5f80eea168c19f5277952e42237493c95491f71f98e25e870c7e99a67301d36"
 dependencies = [
  "cbor2-derive",
  "serde",
@@ -29,9 +29,9 @@ dependencies = [
 
 [[package]]
 name = "cbor2-derive"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4c76b6df087be0a23628f4959f7cb70026a08491a4bac2a5b7a82ec33415c15"
+checksum = "4c92b44444c5bfb9da939c0a1b3a748c0f2faf9be36345e76737ea7ce4126001"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -65,7 +65,7 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "cose2"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "cbor2",
  "serde",
@@ -225,7 +225,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "sd-cwt"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "cbor2",
  "cose2",

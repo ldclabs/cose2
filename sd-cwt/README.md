@@ -34,16 +34,16 @@ policy for you. Issuers provide 16-byte salts; applications still use
 
 ```toml
 [dependencies]
-cbor2 = "1.2"
-cose2 = "0.7"
-sd-cwt = "0.5"
+cbor2 = "1.3"
+cose2 = "1.0"
+sd-cwt = "1.0"
 ```
 
 When working from this repository:
 
 ```toml
 [dependencies]
-cbor2 = "1.2"
+cbor2 = "1.3"
 cose2 = { path = ".." }
 sd-cwt = { path = "../sd-cwt" }
 ```

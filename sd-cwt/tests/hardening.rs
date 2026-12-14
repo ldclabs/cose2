@@ -1160,6 +1160,57 @@ fn issuance_applies_caller_limits_to_the_disclosures_it_creates() {
     )
     .unwrap();
     assert_eq!(restored.disclosed, 1);
+
+    // Byte-encoded disclosures and full SD-CWT payloads must also honor limits.max_depth > 128.
+    let mut very_deep = Value::from(0);
+    for _ in 0..150 {
+        very_deep = Value::Array(vec![very_deep]);
+    }
+    let deep_preissued = Value::Map(vec![
+        (
+            Value::from(iana::CWTClaimIss),
+            Value::from("https://issuer.example"),
+        ),
+        (Value::from(iana::CWTClaimSub), Value::from("subject-deep")),
+        (Value::from(iana::CWTClaimCnf), Value::Map(vec![])),
+        (
+            Value::Tag(TO_BE_REDACTED_TAG, Box::new(Value::from("nested"))),
+            very_deep.clone(),
+        ),
+        (Value::from("plain_deep"), very_deep),
+    ]);
+    let deep_issued = issue_from_preissuance_with_limits(
+        deep_preissued,
+        &mut counting_salts(),
+        &Sha256RedactionHasher,
+        limits,
+    )
+    .unwrap();
+    let encoded_disclosure = deep_issued.disclosures.as_slice()[0].encoded().to_vec();
+    assert!(sd_cwt::Disclosure::from_encoded(encoded_disclosure.clone()).is_err());
+    sd_cwt::Disclosure::from_encoded_with_limits(encoded_disclosure, limits).unwrap();
+
+    let mut deep_msg =
+        Sign1Message::new(Some(cbor2::to_canonical_vec(&deep_issued.value).unwrap()));
+    set_sd_cwt_typ(&mut deep_msg.protected);
+    set_sd_alg(&mut deep_msg.protected, iana::AlgorithmSHA_256);
+    set_disclosures(
+        &mut deep_msg.unprotected,
+        deep_issued.disclosures.as_slice(),
+    );
+    let deep_wire = deep_msg.sign_and_encode(&Toy, None).unwrap();
+    let (_decoded, deep_restored) = verify_validate_and_restore_sd_cwt(
+        &Toy,
+        &deep_wire,
+        None,
+        RestoreMode::Holder,
+        SdCwtValidationOptions {
+            limits,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(deep_restored.disclosed, 1);
 }
 
 #[test]

@@ -38,6 +38,12 @@ impl Key {
         Ok(key)
     }
 
+    pub(crate) fn from_value(value: &Value) -> Result<Self, Error> {
+        let key = Key(CoseMap::from_value(value)?);
+        key.validate()?;
+        Ok(key)
+    }
+
     /// Encodes the key to canonical CBOR bytes.
     pub fn to_vec(&self) -> Result<Vec<u8>, Error> {
         self.validate()?;
@@ -81,25 +87,17 @@ impl Key {
     pub fn ops(&self) -> Result<Option<Vec<Label>>, Error> {
         match self.0.get_array(iana::KeyParameterKeyOps)? {
             None => Ok(None),
-            Some(values) => {
-                let mut ops = Vec::with_capacity(values.len());
-                for v in values {
-                    match v {
-                        Value::Integer(i) => {
-                            ops.push(Label::Int(i64::try_from(*i).map_err(|_| {
-                                Error::UnexpectedType("key_ops integer out of range".into())
-                            })?))
-                        }
-                        Value::Text(s) => ops.push(Label::Text(s.clone())),
-                        _ => {
-                            return Err(Error::UnexpectedType(
-                                "key_ops must be an array of integer or text labels".into(),
-                            ))
-                        }
-                    }
-                }
-                Ok(Some(ops))
-            }
+            Some(values) => values
+                .iter()
+                .map(|v| {
+                    crate::map::label_from_cbor_value(v).map_err(|_| {
+                        Error::UnexpectedType(
+                            "key_ops must be an array of integer or text labels".into(),
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
         }
     }
 
@@ -221,6 +219,27 @@ impl Key {
             key.set_kid(kid.to_vec());
         }
         key
+    }
+
+    /// Extracts `(alg, k, kid, key_ops)` from a validated symmetric COSE_Key.
+    #[cfg(any(
+        feature = "crypto-ring",
+        feature = "crypto-aws-lc-rs",
+        feature = "crypto-aes-gcm"
+    ))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn extract_symmetric(
+        &self,
+        provider: &str,
+        allowed_ops: &[i64],
+        op_desc: &str,
+    ) -> Result<(i64, &[u8], Option<Vec<u8>>, Option<Vec<Label>>), Error> {
+        self.require_integer_kty(iana::KeyTypeSymmetric)?;
+        let alg = self.required_integer_alg(provider)?;
+        let ops = self.ops()?;
+        crate::util::require_key_ops(&ops, allowed_ops, op_desc)?;
+        let k = self.required_bytes(iana::SymmetricKeyParameterK, "k")?;
+        Ok((alg, k, self.kid_owned()?, ops))
     }
 
     /// Builds a symmetric key carrying `alg`, `k`, and optionally a `kid`,
@@ -536,7 +555,7 @@ impl TryFrom<Value> for Key {
     type Error = Error;
 
     fn try_from(value: Value) -> Result<Self, Self::Error> {
-        Self::from_slice(&cbor2::to_canonical_vec(&value)?)
+        Self::from_value(&value)
     }
 }
 
@@ -583,7 +602,12 @@ impl KeySet {
     /// Encodes the key set to canonical CBOR bytes.
     pub fn to_vec(&self) -> Result<Vec<u8>, Error> {
         self.validate()?;
-        Ok(cbor2::to_canonical_vec(self)?)
+        let mut out = Vec::with_capacity(self.0.len().saturating_mul(32) + 1);
+        crate::map::write_head(&mut out, 4, self.0.len() as u64);
+        for key in &self.0 {
+            key.0.write_canonical_to(&mut out)?;
+        }
+        Ok(out)
     }
 
     /// Returns all keys whose `kid` matches.

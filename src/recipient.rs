@@ -79,7 +79,30 @@ impl Recipient {
     /// Encodes the recipient to canonical CBOR bytes.
     pub fn to_vec(&self) -> Result<Vec<u8>, Error> {
         self.validate()?;
-        Ok(cbor2::to_canonical_vec(self)?)
+        let mut out = Vec::with_capacity(64);
+        self.write_canonical_to(&mut out)?;
+        Ok(out)
+    }
+
+    pub(crate) fn write_canonical_to(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        let arity = if self.recipients.is_empty() { 3 } else { 4 };
+        crate::map::write_head(out, 4, arity);
+        match &self.protected_raw {
+            Some(raw) => crate::util::write_bstr(out, raw),
+            None => crate::util::write_bstr(
+                out,
+                &crate::header::encode_protected_unchecked(&self.protected)?,
+            ),
+        }
+        self.unprotected.write_canonical_unchecked(out)?;
+        crate::util::write_opt_bstr(out, self.ciphertext.as_deref());
+        if !self.recipients.is_empty() {
+            crate::map::write_head(out, 4, self.recipients.len() as u64);
+            for child in &self.recipients {
+                child.write_canonical_to(out)?;
+            }
+        }
+        Ok(())
     }
 
     /// Returns the recipient algorithm from protected or unprotected headers.
@@ -314,8 +337,40 @@ impl Recipient {
             .or_else(|| self.unprotected.get(label))
     }
 
-    fn has_zero_length_protected_field(&self) -> bool {
-        self.protected.is_empty()
+    fn require_empty_protected(&self, msg: &str) -> Result<(), Error> {
+        self.protected
+            .is_empty()
+            .then_some(())
+            .ok_or_else(|| Error::Custom(msg.into()))
+    }
+
+    fn require_empty_ciphertext(&self, kind: &str) -> Result<(), Error> {
+        matches!(self.ciphertext.as_deref(), Some([]))
+            .then_some(())
+            .ok_or_else(|| Error::Custom(format!("{kind} requires zero-length ciphertext")))
+    }
+
+    fn require_nonempty_ciphertext(&self, msg: &str) -> Result<(), Error> {
+        self.ciphertext
+            .as_ref()
+            .is_some_and(|c| !c.is_empty())
+            .then_some(())
+            .ok_or_else(|| Error::Custom(msg.into()))
+    }
+
+    fn require_no_nested_recipients(&self, kind: &str) -> Result<(), Error> {
+        self.recipients
+            .is_empty()
+            .then_some(())
+            .ok_or_else(|| Error::Custom(format!("{kind} must not contain nested recipients")))
+    }
+
+    fn require_unprotected_alg(&self, kind: &str) -> Result<(), Error> {
+        self.unprotected
+            .alg()?
+            .is_some()
+            .then_some(())
+            .ok_or_else(|| Error::Custom(format!("{kind} requires alg in unprotected headers")))
     }
 
     fn require_salt_or_party_u_nonce(&self, algorithm: &str) -> Result<(), Error> {
@@ -351,7 +406,7 @@ impl Recipient {
                 .ok_or_else(|| {
                     Error::Custom("ECDH-ES recipient is missing ephemeral key".into())
                 })?;
-            let key = crate::Key::try_from(value.clone())?;
+            let key = crate::Key::from_value(value)?;
             validate_ecdh_public_key(&key, algorithm)?;
         } else {
             let static_key = self.header_value(iana::HeaderAlgorithmParameterStaticKey);
@@ -362,7 +417,7 @@ impl Recipient {
                 ));
             }
             if let Some(value) = static_key {
-                let key = crate::Key::try_from(value.clone())?;
+                let key = crate::Key::from_value(value)?;
                 validate_ecdh_public_key(&key, algorithm)?;
             }
             if static_id.is_some_and(|value| !matches!(value, crate::Value::Bytes(_))) {
@@ -418,87 +473,39 @@ impl Recipient {
 
         match classify_recipient_algorithm(&alg) {
             Some(RecipientAlgorithmClass::Direct) => {
-                if !self.has_zero_length_protected_field() {
-                    return Err(Error::Custom(
-                        "direct COSE_recipient requires a zero-length protected field".into(),
-                    ));
-                }
-                if !matches!(self.ciphertext.as_deref(), Some([])) {
-                    return Err(Error::Custom(
-                        "direct COSE_recipient requires zero-length ciphertext".into(),
-                    ));
-                }
-                if !self.recipients.is_empty() {
-                    return Err(Error::Custom(
-                        "direct COSE_recipient must not contain nested recipients".into(),
-                    ));
-                }
+                self.require_empty_protected(
+                    "direct COSE_recipient requires a zero-length protected field",
+                )?;
+                self.require_empty_ciphertext("direct COSE_recipient")?;
+                self.require_no_nested_recipients("direct COSE_recipient")?;
             }
             Some(RecipientAlgorithmClass::DirectKeyDerivation) => {
-                if !matches!(self.ciphertext.as_deref(), Some([])) {
-                    return Err(Error::Custom(
-                        "direct KDF COSE_recipient requires zero-length ciphertext".into(),
-                    ));
-                }
-                if !self.recipients.is_empty() {
-                    return Err(Error::Custom(
-                        "direct KDF COSE_recipient must not contain nested recipients".into(),
-                    ));
-                }
+                self.require_empty_ciphertext("direct KDF COSE_recipient")?;
+                self.require_no_nested_recipients("direct KDF COSE_recipient")?;
                 self.require_salt_or_party_u_nonce("direct KDF recipient")?;
             }
             Some(RecipientAlgorithmClass::KeyWrap) => {
-                if !self.has_zero_length_protected_field() {
-                    return Err(Error::Custom(
-                        "key-wrap COSE_recipient requires empty protected headers".into(),
-                    ));
-                }
-                if self.unprotected.alg()?.is_none() {
-                    return Err(Error::Custom(
-                        "key-wrap COSE_recipient requires alg in unprotected headers".into(),
-                    ));
-                }
-                if self.ciphertext.as_ref().is_none_or(Vec::is_empty) {
-                    return Err(Error::Custom(
-                        "key-wrap COSE_recipient requires encrypted key ciphertext".into(),
-                    ));
-                }
+                self.require_empty_protected(
+                    "key-wrap COSE_recipient requires empty protected headers",
+                )?;
+                self.require_unprotected_alg("key-wrap COSE_recipient")?;
+                self.require_nonempty_ciphertext(
+                    "key-wrap COSE_recipient requires encrypted key ciphertext",
+                )?;
             }
             Some(RecipientAlgorithmClass::KeyTransport) => {
-                if !self.has_zero_length_protected_field() {
-                    return Err(Error::Custom(
-                        "key-transport COSE_recipient requires empty protected headers".into(),
-                    ));
-                }
-                if self.unprotected.alg()?.is_none() {
-                    return Err(Error::Custom(
-                        "key-transport COSE_recipient requires alg in unprotected headers".into(),
-                    ));
-                }
-                if self.ciphertext.as_ref().is_none_or(Vec::is_empty) {
-                    return Err(Error::Custom(
-                        "key-transport COSE_recipient requires encrypted key ciphertext".into(),
-                    ));
-                }
-                if !self.recipients.is_empty() {
-                    return Err(Error::Custom(
-                        "key-transport COSE_recipient must not contain nested recipients".into(),
-                    ));
-                }
+                self.require_empty_protected(
+                    "key-transport COSE_recipient requires empty protected headers",
+                )?;
+                self.require_unprotected_alg("key-transport COSE_recipient")?;
+                self.require_nonempty_ciphertext(
+                    "key-transport COSE_recipient requires encrypted key ciphertext",
+                )?;
+                self.require_no_nested_recipients("key-transport COSE_recipient")?;
             }
             Some(RecipientAlgorithmClass::DirectKeyAgreement) => {
-                if !matches!(self.ciphertext.as_deref(), Some([])) {
-                    return Err(Error::Custom(
-                        "direct key-agreement COSE_recipient requires zero-length ciphertext"
-                            .into(),
-                    ));
-                }
-                if !self.recipients.is_empty() {
-                    return Err(Error::Custom(
-                        "direct key-agreement COSE_recipient must not contain nested recipients"
-                            .into(),
-                    ));
-                }
+                self.require_empty_ciphertext("direct key-agreement COSE_recipient")?;
+                self.require_no_nested_recipients("direct key-agreement COSE_recipient")?;
                 let Label::Int(alg) = alg else {
                     unreachable!();
                 };
@@ -510,15 +517,10 @@ impl Recipient {
                     alg,
                 )?;
             }
-            Some(RecipientAlgorithmClass::KeyAgreementWithKeyWrap)
-                if self.ciphertext.as_ref().is_none_or(Vec::is_empty) =>
-            {
-                return Err(Error::Custom(
-                    "key-agreement-with-key-wrap COSE_recipient requires encrypted key ciphertext"
-                        .into(),
-                ));
-            }
             Some(RecipientAlgorithmClass::KeyAgreementWithKeyWrap) => {
+                self.require_nonempty_ciphertext(
+                    "key-agreement-with-key-wrap COSE_recipient requires encrypted key ciphertext",
+                )?;
                 let Label::Int(alg) = alg else {
                     unreachable!();
                 };
@@ -543,17 +545,10 @@ impl Recipient {
     }
 
     fn validate_hpke_key_encryption(&self) -> Result<(), Error> {
-        if self.ciphertext.as_ref().is_none_or(Vec::is_empty) {
-            return Err(Error::custom(
-                "COSE-HPKE recipient requires non-empty encrypted CEK ciphertext",
-            ));
-        }
-        if !self.recipients.is_empty() {
-            return Err(Error::custom(
-                "COSE-HPKE recipient must not contain nested recipients",
-            ));
-        }
-        Ok(())
+        self.require_nonempty_ciphertext(
+            "COSE-HPKE recipient requires non-empty encrypted CEK ciphertext",
+        )?;
+        self.require_no_nested_recipients("COSE-HPKE recipient")
     }
 }
 
@@ -756,15 +751,12 @@ impl<'de> Deserialize<'de> for Recipient {
             where
                 A: SeqAccess<'de>,
             {
-                let protected_raw: crate::strict::StrictBytes = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("missing protected header"))?;
-                let unprotected: Header = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("missing unprotected header"))?;
-                let ciphertext: crate::strict::StrictOptionalBytes = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("missing ciphertext"))?;
+                let protected_raw: crate::strict::StrictBytes =
+                    crate::util::next_seq_field(&mut seq, "missing protected header")?;
+                let unprotected: Header =
+                    crate::util::next_seq_field(&mut seq, "missing unprotected header")?;
+                let ciphertext: crate::strict::StrictOptionalBytes =
+                    crate::util::next_seq_field(&mut seq, "missing ciphertext")?;
                 let recipients = seq.next_element::<Vec<Recipient>>()?;
                 if recipients.as_ref().is_some_and(Vec::is_empty) {
                     return Err(A::Error::custom(

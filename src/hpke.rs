@@ -14,8 +14,6 @@
 //!   Encryption mode) and [`Recipient`](crate::Recipient) (Key Encryption
 //!   mode).
 
-use std::borrow::Cow;
-
 use serde::{
     de::{Error as DeError, IgnoredAny, SeqAccess, Visitor},
     ser::{Error as SerError, SerializeSeq},
@@ -23,8 +21,12 @@ use serde::{
 };
 
 use crate::{
-    header::{decode_protected, encode_protected, validate_header_buckets},
-    iana, Error, Header, Label, Recipient, Value,
+    header::{
+        decode_protected, encode_protected, encode_protected_or_raw, validate_header_buckets,
+    },
+    iana,
+    util::next_seq_field,
+    Error, Header, Label, Recipient, Value,
 };
 
 const HPKE_RECIPIENT_CONTEXT: &str = "HPKE Recipient";
@@ -311,7 +313,15 @@ impl HpkeRecipientStructure {
     /// Encodes the `Recipient_structure` using RFC 8949 §4.2.1 deterministic
     /// CBOR as required by `draft-ietf-cose-hpke-27` §3.3.1.
     pub fn to_vec(&self) -> Result<Vec<u8>, Error> {
-        Ok(cbor2::to_canonical_vec(self)?)
+        let protected_raw =
+            encode_protected_or_raw(&self.protected, self.protected_raw.as_deref())?;
+        let mut out = Vec::with_capacity(24 + protected_raw.len() + self.extra_info.len());
+        crate::map::write_head(&mut out, 4, 4);
+        crate::map::write_tstr(&mut out, HPKE_RECIPIENT_CONTEXT);
+        crate::map::write_label(&mut out, &self.next_layer_alg);
+        crate::util::write_bstr(&mut out, protected_raw.as_ref());
+        crate::util::write_bstr(&mut out, &self.extra_info);
+        Ok(out)
     }
 }
 
@@ -320,14 +330,8 @@ impl Serialize for HpkeRecipientStructure {
     where
         S: Serializer,
     {
-        let protected_raw: Cow<'_, [u8]> = match &self.protected_raw {
-            Some(raw) => {
-                crate::header::validate_protected_state(&self.protected, raw)
-                    .map_err(S::Error::custom)?;
-                Cow::Borrowed(raw)
-            }
-            None => Cow::Owned(encode_protected(&self.protected).map_err(S::Error::custom)?),
-        };
+        let protected_raw = encode_protected_or_raw(&self.protected, self.protected_raw.as_deref())
+            .map_err(S::Error::custom)?;
         let mut seq = serializer.serialize_seq(Some(4))?;
         seq.serialize_element(HPKE_RECIPIENT_CONTEXT)?;
         seq.serialize_element(&self.next_layer_alg)?;
@@ -355,23 +359,18 @@ impl<'de> Deserialize<'de> for HpkeRecipientStructure {
             where
                 A: SeqAccess<'de>,
             {
-                let context: String = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("missing Recipient_structure context"))?;
+                let context: String =
+                    next_seq_field(&mut seq, "missing Recipient_structure context")?;
                 if context != HPKE_RECIPIENT_CONTEXT {
                     return Err(A::Error::custom(format!(
                         "unexpected Recipient_structure context {context:?}, expected {HPKE_RECIPIENT_CONTEXT:?}"
                     )));
                 }
-                let next_layer_alg: Label = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("missing next_layer_alg"))?;
-                let protected_raw: crate::strict::StrictBytes = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("missing recipient_protected_header"))?;
-                let extra_info: crate::strict::StrictBytes = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("missing recipient_extra_info"))?;
+                let next_layer_alg: Label = next_seq_field(&mut seq, "missing next_layer_alg")?;
+                let protected_raw: crate::strict::StrictBytes =
+                    next_seq_field(&mut seq, "missing recipient_protected_header")?;
+                let extra_info: crate::strict::StrictBytes =
+                    next_seq_field(&mut seq, "missing recipient_extra_info")?;
                 if seq.next_element::<IgnoredAny>()?.is_some() {
                     return Err(A::Error::invalid_length(5, &self));
                 }

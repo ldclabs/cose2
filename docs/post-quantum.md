@@ -18,7 +18,7 @@ configure PQC backends, and what protocol rules and roadmap items apply.
 
 ## 1. Standards Coverage Matrix
 
-This matrix covers `cose2 0.7.0` and `sd-cwt 0.5.0`. Draft status was checked on 2026-11-30.
+This matrix covers `cose2 1.0.0` and `sd-cwt 1.0.0`. Draft status was checked on 2026-11-30.
 
 | Specification | IETF / IANA Status | Scope | `cose2` Support |
 | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ for custom or HSM/KMS providers:
 | Feature Flag | Module & Types | Underlying Crate | Characteristics |
 | --- | --- | --- | --- |
 | `crypto-ml-dsa` | `cose2::ml_dsa::{MlDsaSigner, MlDsaVerifier, MlDsaSigningMode}` | `ml-dsa` (`0.1`) | Standalone **pure Rust**, with **hedged** (default) and **deterministic** signing. The feature enables `getrandom`. Wasm builds need a compatible entropy backend for hedged signing. [Target support][getrandom] |
-| `crypto-aws-lc-rs` | `cose2::crypto::{RingSigner, RingVerifier}` (also aliased as `BackendSigner` / `BackendVerifier`) | `aws-lc-rs` (`>= 1.18`) | Native AWS-LC backend sharing the unified classical + PQC provider surface (`ml_dsa_from_seed`, `ml_dsa_from_pkcs8`, `ml_dsa`, `from_cose_key`). |
+| `crypto-aws-lc-rs` | `cose2::crypto::{RingSigner, RingVerifier}` (also aliased as `BackendSigner` / `BackendVerifier`) | `aws-lc-rs` (`>= 1.20`) | Native AWS-LC backend sharing the unified classical + PQC provider surface (`ml_dsa_from_seed`, `ml_dsa_from_pkcs8`, `ml_dsa`, `from_cose_key`). |
 
 **Cargo feature additivity:** When both `crypto-ring` and `crypto-aws-lc-rs`
 are enabled in the same dependency graph (for example under `--all-features`),
@@ -275,7 +275,7 @@ assert_eq!(msg.hash_envelope()?, envelope);
 
 ## 5. COSE-HPKE Protocol Abstraction (`draft-ietf-cose-hpke-27`)
 
-`cose2 0.7.0` implements the COSE message layer of draft-27. The application
+`cose2 1.0.0` implements the COSE message layer of draft-27. The application
 supplies the HPKE ciphersuite and single-shot Seal/Open implementation. PQ and
 PQ/T hybrid ciphersuite registrations are tracked separately. [COSE-HPKE draft-27][cose-hpke] · [PQ and hybrid registrations][cose-hpke-pq]
 
@@ -326,7 +326,7 @@ recover the shared CEK via the classical recipient.
 
 ## 6. `sd-cwt` Companion Crate Support
 
-`sd-cwt 0.5.0` (implementing `draft-ietf-spice-sd-cwt-08`) is ready for
+`sd-cwt 1.0.0` (implementing `draft-ietf-spice-sd-cwt-08`) is ready for
 post-quantum issuers:
 
 - `SdCwtValidator` accepts `AlgorithmML_DSA_44 (-48)`,

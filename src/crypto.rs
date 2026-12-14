@@ -83,19 +83,12 @@ impl RingMacer {
 
     /// Creates a provider from a symmetric [`Key`] carrying `alg` and `k`.
     pub fn from_cose_key(key: &Key) -> Result<Self, Error> {
-        key.require_integer_kty(iana::KeyTypeSymmetric)?;
-        let alg = key.required_integer_alg("crypto backend")?;
-        let ops = key.ops()?;
-        crate::util::require_key_ops(
-            &ops,
+        let (alg, k, kid, ops) = key.extract_symmetric(
+            "crypto backend",
             &[iana::KeyOperationMacCreate, iana::KeyOperationMacVerify],
             "MAC creation or verification",
         )?;
-        let mut macer = Self::new(
-            alg,
-            key.required_bytes(iana::SymmetricKeyParameterK, "k")?,
-            key.kid_owned()?,
-        )?;
+        let mut macer = Self::new(alg, k, kid)?;
         macer.key_ops = ops;
         Ok(macer)
     }
@@ -195,19 +188,12 @@ impl RingEncryptor {
 
     /// Creates a provider from a symmetric [`Key`] carrying `alg` and `k`.
     pub fn from_cose_key(key: &Key) -> Result<Self, Error> {
-        key.require_integer_kty(iana::KeyTypeSymmetric)?;
-        let alg = key.required_integer_alg("crypto backend")?;
-        let ops = key.ops()?;
-        crate::util::require_key_ops(
-            &ops,
+        let (alg, k, kid, ops) = key.extract_symmetric(
+            "crypto backend",
             &[iana::KeyOperationEncrypt, iana::KeyOperationDecrypt],
             "encryption or decryption",
         )?;
-        let mut encryptor = Self::new(
-            alg,
-            key.required_bytes(iana::SymmetricKeyParameterK, "k")?,
-            key.kid_owned()?,
-        )?;
+        let mut encryptor = Self::new(alg, k, kid)?;
         encryptor.base_iv = key.base_iv()?.map(ToOwned::to_owned);
         encryptor.key_ops = ops;
         Ok(encryptor)

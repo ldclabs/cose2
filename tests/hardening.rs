@@ -482,6 +482,9 @@ fn dalek_rejects_mismatched_private_and_public_key() {
         Ed25519Verifier::from_cose_key(&public),
         Err(cose2::Error::KeyOperation(_))
     ));
+    let debug = format!("{signer:?}");
+    assert!(debug.contains("Ed25519Signer"));
+    assert!(!debug.contains("SigningKey"));
 }
 
 #[cfg(feature = "crypto-aes-gcm")]

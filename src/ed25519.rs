@@ -6,16 +6,27 @@
 //! specified COSE `Ed25519` algorithm and legacy generic `EdDSA` identifier,
 //! using COSE OKP keys (`kty` = OKP, `crv` = Ed25519).
 
+use std::fmt;
+
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey, PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH};
 
 use crate::{iana, Error, Key, Label, Signer, Verifier};
 
 /// A built-in Ed25519 signing provider for COSE_Sign and COSE_Sign1.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Ed25519Signer {
     alg: i64,
     kid: Option<Vec<u8>>,
     key: SigningKey,
+}
+
+impl fmt::Debug for Ed25519Signer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ed25519Signer")
+            .field("alg", &self.alg)
+            .field("kid", &self.kid)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Ed25519Signer {

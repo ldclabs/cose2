@@ -1,7 +1,5 @@
 //! COSE_KDF_Context and its sub-structures (RFC 9053 §5.2).
 
-use std::borrow::Cow;
-
 use cbor2::Cbor;
 use serde::{
     de::{Error as DeError, IgnoredAny, SeqAccess, Visitor},
@@ -10,7 +8,8 @@ use serde::{
 };
 
 use crate::{
-    header::{decode_protected, encode_protected},
+    header::{decode_protected, encode_protected_or_raw},
+    util::next_seq_field,
     Error, Header, Label,
 };
 
@@ -173,14 +172,8 @@ impl Serialize for SuppPubInfo {
     where
         S: Serializer,
     {
-        let protected_raw: Cow<'_, [u8]> = match &self.protected_raw {
-            Some(raw) => {
-                crate::header::validate_protected_state(&self.protected, raw)
-                    .map_err(S::Error::custom)?;
-                Cow::Borrowed(raw)
-            }
-            None => Cow::Owned(encode_protected(&self.protected).map_err(S::Error::custom)?),
-        };
+        let protected_raw = encode_protected_or_raw(&self.protected, self.protected_raw.as_deref())
+            .map_err(S::Error::custom)?;
         let len = if self.other.is_some() { 3 } else { 2 };
         let mut seq = serializer.serialize_seq(Some(len))?;
         seq.serialize_element(&self.key_data_length)?;
@@ -210,12 +203,9 @@ impl<'de> Deserialize<'de> for SuppPubInfo {
             where
                 A: SeqAccess<'de>,
             {
-                let key_data_length: u64 = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("missing keyDataLength"))?;
-                let protected_raw: crate::strict::StrictBytes = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("missing protected header"))?;
+                let key_data_length: u64 = next_seq_field(&mut seq, "missing keyDataLength")?;
+                let protected_raw: crate::strict::StrictBytes =
+                    next_seq_field(&mut seq, "missing protected header")?;
                 let other = seq.next_element::<crate::strict::StrictBytes>()?;
                 if seq.next_element::<IgnoredAny>()?.is_some() {
                     return Err(A::Error::invalid_length(4, &self));
@@ -300,18 +290,10 @@ impl<'de> Deserialize<'de> for KdfContext {
             where
                 A: SeqAccess<'de>,
             {
-                let algorithm_id: Label = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("missing AlgorithmID"))?;
-                let party_u_info: PartyInfo = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("missing PartyUInfo"))?;
-                let party_v_info: PartyInfo = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("missing PartyVInfo"))?;
-                let supp_pub_info: SuppPubInfo = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("missing SuppPubInfo"))?;
+                let algorithm_id: Label = next_seq_field(&mut seq, "missing AlgorithmID")?;
+                let party_u_info: PartyInfo = next_seq_field(&mut seq, "missing PartyUInfo")?;
+                let party_v_info: PartyInfo = next_seq_field(&mut seq, "missing PartyVInfo")?;
+                let supp_pub_info: SuppPubInfo = next_seq_field(&mut seq, "missing SuppPubInfo")?;
                 let supp_priv_info = seq.next_element::<crate::strict::StrictBytes>()?;
                 if seq.next_element::<IgnoredAny>()?.is_some() {
                     return Err(A::Error::invalid_length(6, &self));

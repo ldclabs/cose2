@@ -49,6 +49,16 @@ enum MlDsaSigningKey {
     MlDsa87(Box<SigningKey<MlDsa87>>),
 }
 
+macro_rules! dispatch_ml_dsa {
+    ($key:expr, $ty:ident, |$inner:ident| $body:expr) => {
+        match $key {
+            $ty::MlDsa44($inner) => $body,
+            $ty::MlDsa65($inner) => $body,
+            $ty::MlDsa87($inner) => $body,
+        }
+    };
+}
+
 // Manual `Debug` keeps private key material out of formatted output.
 impl fmt::Debug for MlDsaSigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -136,39 +146,20 @@ impl MlDsaSigner {
     /// Produces a FIPS 204 hedged (randomized) signature over `data` with empty
     /// context (`ctx = ""`).
     pub fn sign_hedged(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
-        match &self.key {
-            MlDsaSigningKey::MlDsa44(sk) => sign_hedged_inner(sk, data),
-            MlDsaSigningKey::MlDsa65(sk) => sign_hedged_inner(sk, data),
-            MlDsaSigningKey::MlDsa87(sk) => sign_hedged_inner(sk, data),
-        }
+        dispatch_ml_dsa!(&self.key, MlDsaSigningKey, |sk| sign_hedged_inner(sk, data))
     }
 
     /// Produces a FIPS 204 deterministic signature over `data` with empty
     /// context (`ctx = ""`).
     pub fn sign_deterministic(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
-        match &self.key {
-            MlDsaSigningKey::MlDsa44(sk) => sign_deterministic_inner(sk, data),
-            MlDsaSigningKey::MlDsa65(sk) => sign_deterministic_inner(sk, data),
-            MlDsaSigningKey::MlDsa87(sk) => sign_deterministic_inner(sk, data),
-        }
+        dispatch_ml_dsa!(&self.key, MlDsaSigningKey, |sk| {
+            sign_deterministic_inner(sk, data)
+        })
     }
 
     /// Returns the raw FIPS 204 public key bytes (`1312`, `1952`, or `2592` bytes).
     pub fn public_key(&self) -> Vec<u8> {
-        match &self.key {
-            MlDsaSigningKey::MlDsa44(sk) => AsRef::<VerifyingKey<MlDsa44>>::as_ref(sk.as_ref())
-                .encode()
-                .as_slice()
-                .to_vec(),
-            MlDsaSigningKey::MlDsa65(sk) => AsRef::<VerifyingKey<MlDsa65>>::as_ref(sk.as_ref())
-                .encode()
-                .as_slice()
-                .to_vec(),
-            MlDsaSigningKey::MlDsa87(sk) => AsRef::<VerifyingKey<MlDsa87>>::as_ref(sk.as_ref())
-                .encode()
-                .as_slice()
-                .to_vec(),
-        }
+        dispatch_ml_dsa!(&self.key, MlDsaSigningKey, |sk| encode_sk_public(sk))
     }
 
     /// Exports the *public* AKP COSE_Key for this signer (`key_ops` = verify).
@@ -263,11 +254,9 @@ impl MlDsaVerifier {
 
     /// Returns the raw FIPS 204 public key bytes.
     pub fn public_key(&self) -> Vec<u8> {
-        match &self.key {
-            MlDsaVerifyingKey::MlDsa44(vk) => vk.encode().as_slice().to_vec(),
-            MlDsaVerifyingKey::MlDsa65(vk) => vk.encode().as_slice().to_vec(),
-            MlDsaVerifyingKey::MlDsa87(vk) => vk.encode().as_slice().to_vec(),
-        }
+        dispatch_ml_dsa!(&self.key, MlDsaVerifyingKey, |vk| {
+            vk.encode().as_slice().to_vec()
+        })
     }
 
     /// Exports this verifier as a public AKP COSE_Key (`key_ops` = verify).
@@ -295,17 +284,22 @@ impl Verifier for MlDsaVerifier {
     }
 
     fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), Error> {
-        let valid = match &self.key {
-            MlDsaVerifyingKey::MlDsa44(vk) => verify_inner(vk, data, signature),
-            MlDsaVerifyingKey::MlDsa65(vk) => verify_inner(vk, data, signature),
-            MlDsaVerifyingKey::MlDsa87(vk) => verify_inner(vk, data, signature),
-        };
+        let valid = dispatch_ml_dsa!(&self.key, MlDsaVerifyingKey, |vk| {
+            verify_inner(vk, data, signature)
+        });
         if valid {
             Ok(())
         } else {
             Err(Error::verify("ML-DSA signature mismatch"))
         }
     }
+}
+
+fn encode_sk_public<P: MlDsaParams>(sk: &SigningKey<P>) -> Vec<u8> {
+    AsRef::<VerifyingKey<P>>::as_ref(sk)
+        .encode()
+        .as_slice()
+        .to_vec()
 }
 
 fn sign_hedged_inner<P: MlDsaParams>(sk: &SigningKey<P>, data: &[u8]) -> Result<Vec<u8>, Error> {

@@ -509,3 +509,61 @@ fn sign1_decode_limits_cover_the_whole_message_and_headers_can_be_rechecked() {
     collision.unprotected.set_alg(iana::AlgorithmEdDSA);
     assert!(collision.validate_headers().is_err());
 }
+
+#[test]
+fn limits_propagate_to_embedded_protected_headers_and_high_depths() {
+    // [h'bf0126ff', {}, h'00', h''] — indefinite-length protected header map
+    let indefinite_protected = [0x84, 0x44, 0xbf, 0x01, 0x26, 0xff, 0xa0, 0x41, 0x00, 0x40];
+    assert!(Sign1Message::from_slice(&indefinite_protected).is_ok());
+    let definite = CborLimits {
+        require_definite: true,
+        ..CborLimits::default()
+    };
+    assert!(Sign1Message::from_slice_with_limits(&indefinite_protected, definite).is_err());
+
+    // Depth 260 exceeds cbor2's default 128/256 limit when caller permits 300.
+    let depth = 260usize;
+    let mut nested = Vec::with_capacity(depth + 1);
+    nested.resize(depth, 0x81);
+    nested.push(0x00);
+    let deep_limits = CborLimits {
+        max_depth: 300,
+        max_items: 1_000,
+        require_definite: true,
+    };
+    cose2::validate_cbor(&nested, deep_limits).unwrap();
+
+    // Sign1Message [h'', {-100: <depth-260 array>}, h'', h'']
+    let mut sign1_deep = vec![0x84, 0x40, 0xa1, 0x38, 0x63];
+    sign1_deep.extend_from_slice(&nested);
+    sign1_deep.extend_from_slice(&[0x40, 0x40]);
+    let decoded = Sign1Message::from_slice_with_limits(&sign1_deep, deep_limits).unwrap();
+    assert!(decoded.unprotected.contains_key(-100));
+}
+
+#[test]
+fn key_set_rejects_malformed_utf8_in_ignored_entries_and_tag_strip_handles_large_arrays() {
+    let mut valid_key = cose2::Key::new();
+    valid_key.set_kty(iana::KeyTypeSymmetric);
+    valid_key.insert(iana::SymmetricKeyParameterK, vec![1u8; 16]);
+    let valid_bytes = valid_key.to_vec().unwrap();
+
+    // 2-element array: [valid_key, {1: <invalid UTF-8 tstr 0x62 ff ff>}]
+    let mut bad_utf8_set = vec![0x82];
+    bad_utf8_set.extend_from_slice(&valid_bytes);
+    bad_utf8_set.extend_from_slice(&[0xa1, 0x01, 0x62, 0xff, 0xff]);
+    assert!(cose2::KeySet::from_slice(&bad_utf8_set).is_err());
+
+    // Tagged CBOR item with > 100,000 items should still strip known COSE/CWT tags.
+    let count = 100_005u32;
+    let mut large_tagged = vec![
+        0xd9, 0xd9, 0xf7, // tag(55799)
+        0xd8, 0x3d, // tag(61)
+        0xd2, // tag(18)
+        0x9a,
+    ];
+    large_tagged.extend_from_slice(&count.to_be_bytes());
+    large_tagged.resize(large_tagged.len() + count as usize, 0x00);
+    let untagged = cose2::tag::remove_cbor_tag(&large_tagged);
+    assert_eq!(untagged[0], 0x9a);
+}

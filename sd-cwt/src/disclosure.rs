@@ -1,8 +1,8 @@
 //! Salted disclosures, redaction hashing and plaintext disclosure headers.
 
-use crate::validation::{definite_cbor_limits, validate_disclosure_value, validate_text_label};
+use crate::validation::{validate_disclosure_value, validate_text_label};
 use crate::{
-    expect_owned_bytes, label_from_value, value_item_count, ProcessingLimits, TraversalBudget,
+    decode_definite_cbor, expect_owned_bytes, label_from_value, ProcessingLimits, TraversalBudget,
     ALG_SHA_256, HEADER_SD_CLAIMS,
 };
 use cbor2::Value;
@@ -81,6 +81,7 @@ pub enum DisclosureKind {
 pub struct Disclosure {
     pub(super) kind: DisclosureKind,
     encoded: Vec<u8>,
+    items: usize,
 }
 
 impl Disclosure {
@@ -127,12 +128,15 @@ impl Disclosure {
                 limits.max_disclosure_bytes,
             ));
         }
-        cose2::validate_cbor(&encoded, definite_cbor_limits(limits))?;
-        let value: Value = cbor2::from_slice(&encoded)?;
+        let value = decode_definite_cbor(&encoded, limits)?;
         let kind = decode_disclosure_value(value)?;
         validate_disclosure_kind(&kind)?;
-        validate_disclosure_value(&kind, limits)?;
-        Ok(Self { kind, encoded })
+        let items = validate_disclosure_value(&kind, limits)?;
+        Ok(Self {
+            kind,
+            encoded,
+            items,
+        })
     }
 
     /// Returns the decoded disclosure kind.
@@ -170,7 +174,7 @@ impl Disclosure {
         limits: ProcessingLimits,
     ) -> Result<Self, Error> {
         validate_disclosure_kind(&kind)?;
-        validate_disclosure_value(&kind, limits)?;
+        let items = validate_disclosure_value(&kind, limits)?;
         let encoded = encode_kind(&kind)?;
         if encoded.len() > limits.max_disclosure_bytes {
             return Err(Error::limit(
@@ -178,7 +182,11 @@ impl Disclosure {
                 limits.max_disclosure_bytes,
             ));
         }
-        Ok(Self { kind, encoded })
+        Ok(Self {
+            kind,
+            encoded,
+            items,
+        })
     }
 
     /// Returns the salt, which construction and decoding validate as 16 bytes.
@@ -191,23 +199,8 @@ impl Disclosure {
             .expect("disclosure salts are validated to 16 bytes")
     }
 
-    pub(super) fn item_count(&self) -> Result<usize, Error> {
-        let fixed = match &self.kind {
-            DisclosureKind::Decoy { .. } => 2,
-            DisclosureKind::Element { .. } => 2,
-            DisclosureKind::Claim { .. } => 3,
-        };
-        let value = match &self.kind {
-            DisclosureKind::Claim { value, .. } | DisclosureKind::Element { value, .. } => {
-                Some(value)
-            }
-            DisclosureKind::Decoy { .. } => None,
-        };
-        value.map_or(Ok(fixed), |value| {
-            fixed
-                .checked_add(value_item_count(value)?)
-                .ok_or_else(|| Error::custom("SD-CWT item count overflow"))
-        })
+    pub(super) fn item_count(&self) -> usize {
+        self.items
     }
 }
 
@@ -343,7 +336,7 @@ pub fn disclosures_from_unprotected_with_limits(
             return Err(Error::verify("duplicate SD-CWT disclosure salt"));
         }
         remaining_items = remaining_items
-            .checked_sub(disclosure.item_count()?)
+            .checked_sub(disclosure.item_count())
             .ok_or_else(|| Error::limit("SD-CWT disclosure values", limits.max_items))?;
         disclosures.push(disclosure);
     }
@@ -364,18 +357,29 @@ pub fn set_disclosures(header: &mut Header, disclosures: &[Disclosure]) {
     header.insert(HEADER_SD_CLAIMS, Value::Array(values));
 }
 
-/// Encodes a disclosure array canonically without first cloning its value.
+/// Encodes a validated 16-byte-salted disclosure array canonically into a single buffer.
 fn encode_kind(kind: &DisclosureKind) -> Result<Vec<u8>, Error> {
-    let encoded = match kind {
-        DisclosureKind::Claim { salt, key, value } => {
-            cbor2::to_canonical_vec(&(Value::Bytes(salt.clone()), value, key))
-        }
-        DisclosureKind::Element { salt, value } => {
-            cbor2::to_canonical_vec(&(Value::Bytes(salt.clone()), value))
-        }
-        DisclosureKind::Decoy { salt } => cbor2::to_canonical_vec(&[Value::Bytes(salt.clone())]),
+    let (head, salt) = match kind {
+        DisclosureKind::Claim { salt, .. } => (0x83, salt),
+        DisclosureKind::Element { salt, .. } => (0x82, salt),
+        DisclosureKind::Decoy { salt } => (0x81, salt),
     };
-    Ok(encoded?)
+    debug_assert_eq!(salt.len(), 16);
+    let mut out = Vec::with_capacity(48);
+    out.push(head);
+    out.push(0x50);
+    out.extend_from_slice(salt);
+    match kind {
+        DisclosureKind::Claim { key, value, .. } => {
+            cbor2::to_canonical_vec_into(value, &mut out)?;
+            cbor2::to_canonical_vec_into(key, &mut out)?;
+        }
+        DisclosureKind::Element { value, .. } => {
+            cbor2::to_canonical_vec_into(value, &mut out)?;
+        }
+        DisclosureKind::Decoy { .. } => {}
+    }
+    Ok(out)
 }
 
 fn kind_to_value(kind: &DisclosureKind) -> Value {

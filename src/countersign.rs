@@ -35,13 +35,10 @@ impl CounterSignature {
         external_aad: &[u8],
         payload: &[u8],
     ) -> Result<Vec<u8>, Error> {
-        util::encode_structure(&(
+        util::encode_structure(
             "CounterSignature",
-            serde_bytes::Bytes::new(body_protected),
-            serde_bytes::Bytes::new(sign_protected),
-            serde_bytes::Bytes::new(external_aad),
-            serde_bytes::Bytes::new(payload),
-        ))
+            &[body_protected, sign_protected, external_aad, payload],
+        )
     }
 
     /// Prepares the bytes for an external or asynchronous countersigner.
@@ -168,7 +165,7 @@ impl CounterSignature {
         };
 
         let protected = decode_protected(protected_raw)?;
-        let unprotected = Header::from_slice(&cbor2::to_canonical_vec(&items[1])?)?;
+        let unprotected = Header::from_value(&items[1])?;
         validate_header_buckets(&protected, &unprotected)?;
         Ok(Self {
             protected,

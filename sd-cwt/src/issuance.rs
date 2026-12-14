@@ -83,12 +83,27 @@ pub fn issue_from_preissuance_with_limits(
     })
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum DigestKey {
+    Sha256([u8; 32]),
+    Other(Box<[u8]>),
+}
+
+impl DigestKey {
+    fn from_slice(bytes: &[u8]) -> Self {
+        match <[u8; 32]>::try_from(bytes) {
+            Ok(arr) => Self::Sha256(arr),
+            Err(_) => Self::Other(bytes.into()),
+        }
+    }
+}
+
 struct IssueContext<'a> {
     salts: &'a mut dyn SaltGenerator,
     hasher: &'a dyn RedactionHasher,
     decoy_ids: HashSet<u64>,
     salts_used: HashSet<[u8; 16]>,
-    digests_used: HashSet<Vec<u8>>,
+    digests_used: HashSet<DigestKey>,
     disclosures: Vec<Disclosure>,
     disclosure_bytes: usize,
     budget: TraversalBudget,
@@ -123,7 +138,7 @@ impl IssueContext<'_> {
         }
         let digest = disclosure.redacted_hash(self.hasher);
         crate::disclosure::validate_hash_length(self.hasher.algorithm(), &digest)?;
-        if !self.digests_used.insert(digest.clone()) {
+        if !self.digests_used.insert(DigestKey::from_slice(&digest)) {
             return Err(Error::verify(
                 "redaction hash collision while issuing SD-CWT disclosures",
             ));

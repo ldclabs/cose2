@@ -380,7 +380,7 @@ impl Default for ProcessingLimits {
 
 struct TraversalBudget {
     limits: ProcessingLimits,
-    visited: usize,
+    pub(crate) visited: usize,
 }
 
 impl TraversalBudget {
@@ -418,19 +418,120 @@ impl TraversalBudget {
     }
 }
 
-fn label_from_value(value: &Value) -> Result<Label, Error> {
-    match value {
-        Value::Integer(value) => i64::try_from(*value)
-            .map(Label::Int)
-            .map_err(|_| Error::UnexpectedType("claim key integer out of range".into())),
-        Value::Text(value) if (1..=255).contains(&value.len()) => Ok(Label::Text(value.clone())),
-        Value::Text(_) => Err(Error::UnexpectedType(
-            "SD-CWT text claim keys must contain 1 to 255 octets".into(),
-        )),
-        _ => Err(Error::UnexpectedType(
-            "disclosed claim key must be an integer or text string".into(),
-        )),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MapKeyRef<'a> {
+    Int(i128),
+    Text(&'a str),
+}
+
+impl<'a> MapKeyRef<'a> {
+    pub(crate) fn from_claim_value(value: &'a Value) -> Result<Self, Error> {
+        match value {
+            Value::Integer(value) => i64::try_from(*value)
+                .map(|i| Self::Int(i128::from(i)))
+                .map_err(|_| Error::UnexpectedType("claim key integer out of range".into())),
+            Value::Text(value) if (1..=255).contains(&value.len()) => Ok(Self::Text(value)),
+            Value::Text(_) => Err(Error::UnexpectedType(
+                "SD-CWT text claim keys must contain 1 to 255 octets".into(),
+            )),
+            _ => Err(Error::UnexpectedType(
+                "disclosed claim key must be an integer or text string".into(),
+            )),
+        }
     }
+
+    pub(crate) fn from_safe_value(value: &'a Value) -> Result<Self, Error> {
+        match value {
+            Value::Integer(value) => Ok(Self::Int(i128::from(*value))),
+            Value::Text(value) if (1..=255).contains(&value.len()) => Ok(Self::Text(value)),
+            Value::Text(_) => Err(Error::UnexpectedType(
+                "SD-CWT text map keys must contain 1 to 255 octets".into(),
+            )),
+            _ => Err(Error::UnexpectedType(
+                "SD-CWT safe-map keys must be integers or text strings".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn from_label(label: &'a Label) -> Self {
+        match label {
+            Label::Int(i) => Self::Int(i128::from(*i)),
+            Label::Text(s) => Self::Text(s),
+        }
+    }
+
+    pub(crate) fn to_claim_label(self) -> Label {
+        match self {
+            Self::Int(i) => Label::Int(i64::try_from(i).expect("claim key int validated to i64")),
+            Self::Text(s) => Label::Text(s.to_owned()),
+        }
+    }
+}
+
+pub(crate) fn key_matches_ref(value: &Value, target: MapKeyRef<'_>) -> bool {
+    match (value, target) {
+        (Value::Integer(a), MapKeyRef::Int(b)) => i128::from(*a) == b,
+        (Value::Text(a), MapKeyRef::Text(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SortedIntGate {
+    max_int: Option<i128>,
+    unsorted: bool,
+}
+
+impl SortedIntGate {
+    pub(crate) fn try_accept(&mut self, key: MapKeyRef<'_>) -> Option<bool> {
+        if self.unsorted {
+            return None;
+        }
+        if let MapKeyRef::Int(n) = key {
+            if self.max_int.is_none_or(|prev| n > prev) {
+                self.max_int = Some(n);
+                return Some(true);
+            }
+            if self.max_int == Some(n) {
+                return Some(false);
+            }
+        }
+        self.unsorted = true;
+        None
+    }
+}
+
+fn label_from_value(value: &Value) -> Result<Label, Error> {
+    MapKeyRef::from_claim_value(value).map(MapKeyRef::to_claim_label)
+}
+
+pub(crate) fn decode_definite_cbor(data: &[u8], limits: ProcessingLimits) -> Result<Value, Error> {
+    cose2::validate_cbor(data, validation::definite_cbor_limits(limits))?;
+    cbor2::de::Deserializer::from_slice_with_recursion_limit(data, limits.max_depth)
+        .into_iter::<Value>()
+        .next()
+        .ok_or_else(|| Error::Cbor("unexpected end of CBOR".into()))?
+        .map_err(Error::from)
+}
+
+pub(crate) fn decode_payload_claims_map(
+    message: &cose2::Sign1Message,
+    limits: ProcessingLimits,
+) -> Result<Value, Error> {
+    let payload = message
+        .payload
+        .as_deref()
+        .ok_or_else(|| Error::custom("SD-CWT message must carry an embedded payload"))?;
+    if payload.len() > limits.max_input_bytes {
+        return Err(Error::limit("SD-CWT payload bytes", limits.max_input_bytes));
+    }
+    let value = decode_definite_cbor(payload, limits)?;
+    if !matches!(value, Value::Map(_)) {
+        return Err(Error::UnexpectedType(
+            "SD-CWT payload must be a claims map".into(),
+        ));
+    }
+    Ok(value)
 }
 
 fn expect_bytes<'a>(value: &'a Value, name: &str) -> Result<&'a [u8], Error> {
@@ -445,28 +546,6 @@ fn expect_owned_bytes(value: Value, name: &str) -> Result<Vec<u8>, Error> {
         Value::Bytes(bytes) => Ok(bytes),
         _ => Err(Error::UnexpectedType(name.into())),
     }
-}
-
-fn value_item_count(value: &Value) -> Result<usize, Error> {
-    let mut count = 0usize;
-    let mut pending = vec![value];
-    while let Some(value) = pending.pop() {
-        count = count
-            .checked_add(1)
-            .ok_or_else(|| Error::custom("SD-CWT item count overflow"))?;
-        match value {
-            Value::Array(items) => pending.extend(items),
-            Value::Map(entries) => {
-                for (key, value) in entries {
-                    pending.push(key);
-                    pending.push(value);
-                }
-            }
-            Value::Tag(_, value) => pending.push(value),
-            _ => {}
-        }
-    }
-    Ok(count)
 }
 
 #[cfg(test)]
